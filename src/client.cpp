@@ -731,6 +731,7 @@ int Client::run() {
     PostProcessPipeline postProcess;
     falcon::Matrix4f postPrevViewProj{};
     bool postHasPrevViewProj = false;
+    int postJitterIndex = 1;  // Halton(2,3) sub-pixel jitter step for the DLSS 5 native path (1-based, wraps every 64 frames)
     const auto applyShaderPack = [&] {
         const std::string& id = gameOptions.shaderPack;
         // (until a pack that names its own block ids is loaded: every block is 0)
@@ -1789,7 +1790,8 @@ int Client::run() {
         // options decide whether this frame renders the world at the internal size below the window
         // and upscales it, and whether generated in-between frames are shown.
         const PostProcessSettings postSettings = resolvePostProcessSettings(
-            gameOptions.upscalingMode, gameOptions.upscalingSharpness, gameOptions.frameGeneration, gameOptions.dlss5Experimental);
+            gameOptions.upscalingMode, gameOptions.upscalingSharpness, gameOptions.frameGeneration, gameOptions.dlss5Experimental,
+            gameOptions.frameGenerationMultiplier);
         // A shader pack draws the world into an off-screen picture (colour and depth) and puts that
         // picture on the window through its one full-screen pass; the HUD, the menus and every other
         // screen are drawn afterwards and are not touched by it (as with Iris).
@@ -1802,6 +1804,25 @@ int Client::run() {
         // postfx upscales the result to the full output size.
         const int worldW = postfxFrame ? postProcess.internalWidth() : fbW;
         const int worldH = postfxFrame ? postProcess.internalHeight() : fbH;
+        // Sub-pixel jitter for the experimental DLSS 5 path: on the native (non-shader-pack)
+        // world path the camera projection is offset by a Halton(2,3) sequence in output pixels
+        // (+/-0.5 px), and the same offset is handed to the temporal upscale so history re-aligns.
+        // Shader packs draw through their own pipeline (irisFrame stays unjittered), so packs and
+        // every non-DLSS-5 frame keep the projection at zero.
+        if (session != nullptr) {
+            if (postfxFrame && !shaderFrame && postSettings.dlss5 && postSettings.jitterAware) {
+                float jitterPxX = 0.0f;
+                float jitterPxY = 0.0f;
+                haltonJitterPixels(postJitterIndex, jitterPxX, jitterPxY);
+                postJitterIndex = postJitterIndex % 64 + 1;
+                session->setProjectionJitter(outputPixelJitterToNdc(jitterPxX, fbW), outputPixelJitterToNdc(jitterPxY, fbH));
+                postProcess.setJitter(jitterPxX, jitterPxY);
+            } else {
+                postJitterIndex = 1;
+                session->setProjectionJitter(0.0f, 0.0f);
+                postProcess.setJitter(0.0f, 0.0f);
+            }
+        }
         if (shaderFrame) {
             // What the pack's uniforms are given: the camera it is drawn with, and the time of the world.
             if (session != nullptr) session->setIrisPipeline(shaderPipeline.active() && shaderPipeline.isIris() ? shaderPipeline.iris() : nullptr);
@@ -1900,17 +1921,28 @@ int Client::run() {
             }
             guiRenderer.end();
         };
-        // Frame generation: show one generated in-between world frame before the real one, with the
-        // same HUD drawn over it so the HUD and menus do not flicker. Window only, and never while
-        // recording, capturing, benchmarking or hidden (those must see only real frames); the real
-        // world frame is put back before the real HUD and all screenshot/record paths below.
-        if (postfxFrame && recordFbo == 0 && !recording && !options_.capturePath && !options_.benchmark && !window.background() &&
-            postProcess.renderGeneratedFrame(0, 0.5f)) {
-            ++postfxTraceGenerated;
-            drawGui();
-            window.swapBuffers();
-            ++postfxTraceSwaps;
-            postProcess.presentCapturedFrame(0);
+        // Frame generation: show K generated world frames before the real one (K from the
+        // Frame Generation Multiplier: 0..11 per rendered frame, scheduled fractionally), with the
+        // same HUD drawn over each so the HUD and menus do not flicker. Window only, and never
+        // while recording, capturing, benchmarking or hidden (those must see only real frames).
+        // All K generated frames are presented back-to-back (no sleep between them; the loop stays
+        // uncapped when vsync is off), then the real world frame is put back once before the real
+        // HUD and all screenshot/record paths below.
+        if (postfxFrame && recordFbo == 0 && !recording && !options_.capturePath && !options_.benchmark && !window.background()) {
+            const int generatedCount = postProcess.takeGeneratedFrameCount();
+            int generatedShown = 0;
+            for (int i = 0; i < generatedCount; ++i) {
+                if (!postProcess.renderGeneratedFrame(0, generatedFrameAlpha(i, generatedCount))) break;
+                ++generatedShown;
+                ++postfxTraceGenerated;
+                drawGui();
+                window.swapBuffers();
+                ++postfxTraceSwaps;
+            }
+            if (generatedShown > 0) {
+                postProcess.presentCapturedFrame(0);  // put the real world frame back once
+                if (session != nullptr) session->noteGeneratedFrames(generatedShown);
+            }
         }
         drawGui();
         markPhase(kFrameGui);
@@ -1999,11 +2031,14 @@ int Client::run() {
         ++postfxTraceSwaps;
         ++postfxTraceFrames;
         if (postfxTrace && millis - postfxTraceLastMillis >= 1000.0) {
-            falcon::log::line("postfx trace: t=%.1fs frames=%llu generated=%llu swaps=%llu active=%d frameGen=%d internal=%dx%d output=%dx%d\n",
+            falcon::log::line("postfx trace: t=%.1fs frames=%llu generated=%llu swaps=%llu active=%d frameGen=%d mult=%.1f internal=%dx%d output=%dx%d "
+                              "refresh=%d maxFps=%d vsync=%d dlss5=%d\n",
                               millis / 1000.0, static_cast<unsigned long long>(postfxTraceFrames),
                               static_cast<unsigned long long>(postfxTraceGenerated), static_cast<unsigned long long>(postfxTraceSwaps),
-                              postProcess.active() ? 1 : 0, postProcess.frameGenerationActive() ? 1 : 0, postProcess.internalWidth(),
-                              postProcess.internalHeight(), postProcess.outputWidth(), postProcess.outputHeight());
+                              postProcess.active() ? 1 : 0, postProcess.frameGenerationActive() ? 1 : 0,
+                              static_cast<double>(postProcess.settings().frameGenerationMultiplier), postProcess.internalWidth(),
+                              postProcess.internalHeight(), postProcess.outputWidth(), postProcess.outputHeight(), window.refreshRate(),
+                              gameOptions.framerateLimit, gameOptions.enableVsync ? 1 : 0, postProcess.settings().dlss5 ? 1 : 0);
             std::fflush(stdout);  // (the trace is read live from a redirected log, which is otherwise block-buffered)
             postfxTraceLastMillis = millis;
         }

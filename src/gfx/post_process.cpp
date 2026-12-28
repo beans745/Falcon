@@ -20,6 +20,8 @@ constexpr gl::GLenum kUnsignedInt248 = 0x84FA;           // GL_UNSIGNED_INT_24_8
 constexpr gl::GLenum kDepthStencilAttachment = 0x821A;   // GL_DEPTH_STENCIL_ATTACHMENT
 constexpr gl::GLenum kTexture2 = 0x84C2;                 // GL_TEXTURE2 (gl.hpp only names TEXTURE0/TEXTURE1)
 constexpr gl::GLenum kTexture3 = 0x84C3;                 // GL_TEXTURE3
+constexpr gl::GLenum kReadFramebuffer = 0x8CA8;          // GL_READ_FRAMEBUFFER
+constexpr gl::GLenum kDrawFramebuffer = 0x8CA9;          // GL_DRAW_FRAMEBUFFER
 
 // The fraction of the reprojected history the temporal upscale keeps each frame (DLSS 5 path).
 constexpr float kTemporalHistoryBlend = 0.25f;
@@ -49,7 +51,10 @@ const char* const kFullscreenVertex =
 // 3x3 Catmull-Rom-style bicubic upscale. Each tap is one source texel around the nearest texel;
 // the cubic kernel weights are evaluated at the sub-texel position and renormalised. With history
 // valid (DLSS 5 experimental), the previous upscaled frame is looked up through the camera-delta
-// UV transform, clamped to the current neighbourhood against ghosting, and blended in.
+// UV transform, clamped to the 3x3 current-neighbourhood min/max against ghosting (the same nine
+// taps the filter already reads), and blended in. With depth valid (the native scene path keeps a
+// depth history), the blend is reduced where the current and reprojected previous depths disagree
+// (disocclusion: newly revealed or much nearer geometry must not pull in stale history).
 const char* const kUpscaleFragment =
     "#version 330 core\n"
     "in vec2 vUv;\n"
@@ -59,6 +64,9 @@ const char* const kUpscaleFragment =
     "uniform float uHistoryValid;\n"
     "uniform float uHistoryBlend;\n"
     "uniform mat4 uHistoryTransform;\n"
+    "uniform sampler2D uPrevDepth;\n"
+    "uniform sampler2D uCurDepth;\n"
+    "uniform float uDepthValid;\n"
     "out vec4 fragColor;\n"
     "float crKernel(float x) {\n"
     "    x = abs(x);\n"
@@ -79,12 +87,17 @@ const char* const kUpscaleFragment =
     "    vec3 wx = crWeights(f.x);\n"
     "    vec3 wy = crWeights(f.y);\n"
     "    vec3 col = vec3(0.0);\n"
+    "    vec3 nbrMin = vec3(1.0);\n"
+    "    vec3 nbrMax = vec3(0.0);\n"
     "    for (int j = 0; j < 3; ++j) {\n"
     "        for (int i = 0; i < 3; ++i) {\n"
     "            vec2 samplePos = center + vec2(float(i - 1), float(j - 1));\n"
     "            float wxi = i == 0 ? wx.x : (i == 1 ? wx.y : wx.z);\n"
     "            float wyj = j == 0 ? wy.x : (j == 1 ? wy.y : wy.z);\n"
-    "            col += texture(uSource, samplePos / srcSize).rgb * (wxi * wyj);\n"
+    "            vec3 sampleCol = texture(uSource, samplePos / srcSize).rgb;\n"
+    "            col += sampleCol * (wxi * wyj);\n"
+    "            nbrMin = min(nbrMin, sampleCol);\n"
+    "            nbrMax = max(nbrMax, sampleCol);\n"
     "        }\n"
     "    }\n"
     "    if (uHistoryValid > 0.5) {\n"
@@ -93,8 +106,15 @@ const char* const kUpscaleFragment =
     "            vec2 huv = hp.xy / hp.z;\n"
     "            if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {\n"
     "                vec3 hist = texture(uHistory, huv).rgb;\n"
-    "                hist = clamp(hist, col - 0.125, col + 0.125);\n"
-    "                col = mix(col, hist, clamp(uHistoryBlend, 0.0, 0.9));\n"
+    "                hist = clamp(hist, nbrMin, nbrMax);\n"
+    "                float blend = clamp(uHistoryBlend, 0.0, 0.9);\n"
+    "                if (uDepthValid > 0.5) {\n"
+    "                    float dCur = texture(uCurDepth, vUv).r;\n"
+    "                    float dPrev = texture(uPrevDepth, huv).r;\n"
+    "                    float rel = abs(dCur - dPrev) / max(max(dCur, 1e-4), max(dPrev, 1e-4));\n"
+    "                    blend *= 1.0 - smoothstep(0.05, 0.25, rel);\n"
+    "                }\n"
+    "                col = mix(col, hist, blend);\n"
     "            }\n"
     "        }\n"
     "    }\n"
@@ -263,9 +283,59 @@ float sharpnessAmount(int sharpness0to100) {
     return static_cast<float>(std::clamp(sharpness0to100, 0, 100)) / 100.0f;
 }
 
-PostProcessSettings resolvePostProcessSettings(UpscalingMode upscalingMode, int sharpness0to100, bool frameGeneration, bool dlss5Experimental) {
+float clampFrameGenerationMultiplier(float multiplier) {
+    if (!std::isfinite(multiplier)) return kDefaultFrameGenerationMultiplier;
+    return std::clamp(multiplier, kMinFrameGenerationMultiplier, kMaxFrameGenerationMultiplier);
+}
+
+int takeFrameGenerationCount(float multiplier, float& credit) {
+    const float m = clampFrameGenerationMultiplier(multiplier);
+    if (!std::isfinite(credit) || credit < 0.0f) credit = 0.0f;
+    credit += m - 1.0f;
+    int count = static_cast<int>(std::floor(credit + 1e-4f));  // (the epsilon keeps exact halves, like 0.5 + 0.5, from rounding down)
+    count = std::clamp(count, 0, kMaxGeneratedFramesPerFrame);
+    credit -= static_cast<float>(count);
+    if (!std::isfinite(credit) || credit < 0.0f) credit = 0.0f;
+    // With the multiplier clamped to at most 12 the remainder is always below 1 already; keep the
+    // invariant even if rounding left it at exactly 1.
+    if (credit >= 1.0f) credit = std::nextafter(1.0f, 0.0f);
+    return count;
+}
+
+float generatedFrameAlpha(int index, int count) {
+    if (count <= 0) return 0.5f;
+    return static_cast<float>(std::clamp(index, 0, count - 1) + 1) / static_cast<float>(count + 1);
+}
+
+float haltonSequence(int index, int base) {
+    if (index <= 0 || base < 2) return 0.0f;
+    double fraction = 1.0;
+    double result = 0.0;
+    int i = index;
+    while (i > 0) {
+        fraction /= static_cast<double>(base);
+        result += fraction * static_cast<double>(i % base);
+        i /= base;
+    }
+    return static_cast<float>(result);
+}
+
+void haltonJitterPixels(int index, float& jitterX, float& jitterY) {
+    if (index <= 0) index = 1;
+    jitterX = haltonSequence(index, 2) - 0.5f;
+    jitterY = haltonSequence(index, 3) - 0.5f;
+}
+
+float outputPixelJitterToNdc(float jitterPixels, int outputSize) {
+    if (outputSize <= 0) return 0.0f;
+    return 2.0f * jitterPixels / static_cast<float>(outputSize);
+}
+
+PostProcessSettings resolvePostProcessSettings(UpscalingMode upscalingMode, int sharpness0to100, bool frameGeneration, bool dlss5Experimental,
+                                               float frameGenerationMultiplier) {
     PostProcessSettings settings;
     settings.sharpness = sharpnessAmount(sharpness0to100);
+    settings.frameGenerationMultiplier = clampFrameGenerationMultiplier(frameGenerationMultiplier);
     settings.dlss5 = dlss5Experimental;
     if (dlss5Experimental) {
         // The experimental DLSS 5 path needs both pieces: upscaling (a preset to pick the internal
@@ -387,6 +457,30 @@ bool PostProcessPipeline::ensureShaders() {
         frameGenProg_ = ShaderProgram();
         return false;
     }
+    // Uniform locations never change while the program lives: look them up once here instead of
+    // asking the driver on every pass (the 12x generated-frame path draws many times a second).
+    upscaleU_.source = upscaleProg_.uniform("uSource");
+    upscaleU_.sourceSize = upscaleProg_.uniform("uSourceSize");
+    upscaleU_.history = upscaleProg_.uniform("uHistory");
+    upscaleU_.historyValid = upscaleProg_.uniform("uHistoryValid");
+    upscaleU_.historyBlend = upscaleProg_.uniform("uHistoryBlend");
+    upscaleU_.historyTransform = upscaleProg_.uniform("uHistoryTransform");
+    upscaleU_.prevDepth = upscaleProg_.uniform("uPrevDepth");
+    upscaleU_.curDepth = upscaleProg_.uniform("uCurDepth");
+    upscaleU_.depthValid = upscaleProg_.uniform("uDepthValid");
+    rcasU_.source = rcasProg_.uniform("uSource");
+    rcasU_.targetSize = rcasProg_.uniform("uTargetSize");
+    rcasU_.sharpness = rcasProg_.uniform("uSharpness");
+    copyU_.source = copyProg_.uniform("uSource");
+    frameGenU_.cur = frameGenProg_.uniform("uCur");
+    frameGenU_.prev = frameGenProg_.uniform("uPrev");
+    frameGenU_.prevDepth = frameGenProg_.uniform("uPrevDepth");
+    frameGenU_.curDepth = frameGenProg_.uniform("uCurDepth");
+    frameGenU_.depthValid = frameGenProg_.uniform("uDepthValid");
+    frameGenU_.alpha = frameGenProg_.uniform("uAlpha");
+    frameGenU_.useReproj = frameGenProg_.uniform("uUseReproj");
+    frameGenU_.historyTransform = frameGenProg_.uniform("uHistoryTransform");
+    frameGenU_.frameSize = frameGenProg_.uniform("uFrameSize");
     shadersReady_ = true;
     return true;
 }
@@ -484,13 +578,24 @@ bool PostProcessPipeline::beginFrame(int outputWidth, int outputHeight, int inte
             return false;
         }
     }
+    if (wantsTemporal || wantsFrameGen) {
+        // Depth history at the internal (scene) size: the temporal upscale rejects disoccluded
+        // history with it and frame generation uses it to back off from the previous frame.
+        if (!ensureTarget(depthHist_[0], internalW_, internalH_, true) || !ensureTarget(depthHist_[1], internalW_, internalH_, true)) {
+            fail("could not create the depth history framebuffers");
+            return false;
+        }
+    }
 
     // History bookkeeping. Changing sizes, or switching frame generation / temporal accumulation
     // on or off, drops stale history so a generated or accumulated frame never blends a frame from
-    // a different resolution or an unrelated moment.
+    // a different resolution or an unrelated moment. A multiplier change only resets the
+    // fractional generated-frame credit.
     const bool sizeChange = !sized_ || outW_ != prevOutW_ || outH_ != prevOutH_ || internalW_ != prevInternalW_ || internalH_ != prevInternalH_;
     const bool toggleFrameGen = wantsFrameGen != prevWantsFrameGen_;
     const bool toggleTemporal = wantsTemporal != prevWantsTemporal_;
+    const float multiplier = clampFrameGenerationMultiplier(settings_.frameGenerationMultiplier);
+    const bool multiplierChange = std::fabs(multiplier - prevMultiplier_) > 1e-4f;
     if (sizeChange) {
         sized_ = true;
         prevOutW_ = outW_;
@@ -504,12 +609,18 @@ bool PostProcessPipeline::beginFrame(int outputWidth, int outputHeight, int inte
         swappedThisFrame_ = false;
         accumWrite_ = 0;
         accumValid_ = false;
+        depthWrite_ = 0;
+        depthCount_ = 0;
+        frameJitter_[0][0] = frameJitter_[0][1] = frameJitter_[1][0] = frameJitter_[1][1] = 0.0f;
     } else if (toggleFrameGen) {
         frameWrite_ = 0;
         frameCount_ = 0;
         prevFrameValid_ = false;
         lastFrameCaptured_ = false;
         swappedThisFrame_ = false;
+        depthWrite_ = 0;
+        depthCount_ = 0;
+        frameJitter_[0][0] = frameJitter_[0][1] = frameJitter_[1][0] = frameJitter_[1][1] = 0.0f;
     } else if (swappedThisFrame_) {
         swappedThisFrame_ = false;  // swapHistory() already advanced the history this cycle
     } else {
@@ -520,10 +631,16 @@ bool PostProcessPipeline::beginFrame(int outputWidth, int outputHeight, int inte
         lastFrameCaptured_ = false;
         prevFrameValid_ = wantsFrameGen && frameCount_ >= 1;
     }
+    if (sizeChange || toggleFrameGen || multiplierChange || !wantsFrameGen) genCredit_ = 0.0f;
     if (toggleTemporal || !wantsTemporal) {
         accumWrite_ = 0;
         accumValid_ = false;
     }
+    if (!wantsTemporal && !wantsFrameGen) {
+        depthWrite_ = 0;
+        depthCount_ = 0;
+    }
+    prevMultiplier_ = multiplier;
     prevWantsFrameGen_ = wantsFrameGen;
     prevWantsTemporal_ = wantsTemporal;
 
@@ -565,19 +682,74 @@ void PostProcessPipeline::drawFullscreen() {
     gl::BindVertexArray(0);
 }
 
+void PostProcessPipeline::copyTextureTo(gl::GLuint texture, gl::GLuint targetFbo, int targetWidth, int targetHeight) {
+    gl::Disable(gl::DEPTH_TEST);
+    gl::Disable(gl::CULL_FACE);
+    gl::Disable(gl::BLEND);
+    gl::Disable(gl::SCISSOR_TEST);
+    gl::BindFramebuffer(gl::FRAMEBUFFER, targetFbo);
+    gl::Viewport(0, 0, targetWidth, targetHeight);
+    copyProg_.use();
+    gl::ActiveTexture(gl::TEXTURE0);
+    gl::BindTexture(gl::TEXTURE_2D, texture);
+    if (copyU_.source >= 0) gl::Uniform1i(copyU_.source, 0);
+    drawFullscreen();
+    gl::UseProgram(0);
+    resetTextureUnits();
+}
+
+void PostProcessPipeline::storeSceneDepth(gl::GLuint targetFbo) {
+    if (scene_.fbo == 0 || scene_.depth == 0 || depthHist_[depthWrite_].fbo == 0) return;
+    gl::Disable(gl::DEPTH_TEST);
+    gl::Disable(gl::CULL_FACE);
+    gl::Disable(gl::BLEND);
+    gl::Disable(gl::SCISSOR_TEST);
+    gl::BindFramebuffer(kReadFramebuffer, scene_.fbo);
+    gl::BindFramebuffer(kDrawFramebuffer, depthHist_[depthWrite_].fbo);
+    gl::BlitFramebuffer(0, 0, internalW_, internalH_, 0, 0, depthHist_[depthWrite_].width, depthHist_[depthWrite_].height, gl::DEPTH_BUFFER_BIT, gl::NEAREST);
+    depthWrite_ ^= 1;
+    depthCount_ = std::min(2, depthCount_ + 1);
+    gl::BindFramebuffer(gl::FRAMEBUFFER, targetFbo);
+    gl::Viewport(0, 0, outW_, outH_);
+}
+
 bool PostProcessPipeline::runWorldPass(gl::GLuint sourceTexture, int sourceWidth, int sourceHeight, gl::GLuint targetFbo, int targetWidth, int targetHeight,
-                                       bool temporal, bool sharpen, bool capture) {
+                                       bool upscale, bool temporal, bool sharpen, bool capture, gl::GLuint prevDepthTex, gl::GLuint curDepthTex) {
     if (!active_ || !shadersReady_ || sourceTexture == 0 || targetWidth <= 0 || targetHeight <= 0) return false;
     gl::Disable(gl::DEPTH_TEST);
     gl::Disable(gl::CULL_FACE);
     gl::Disable(gl::BLEND);
     gl::Disable(gl::SCISSOR_TEST);
 
+    const gl::GLuint captureFbo = capture ? frames_[frameWrite_].fbo : 0;
+    if (capture && captureFbo == 0) return false;
+    const gl::GLuint finalFbo = capture ? captureFbo : targetFbo;
+
+    if (!upscale) {
+        // ---- nothing to upscale (frame generation alone at native size): straight copy ----
+        // The Catmull-Rom filter and RCAS sharpening only exist to repair a scaled picture, so skip
+        // both and hand the world picture through untouched.
+        copyTextureTo(sourceTexture, finalFbo, targetWidth, targetHeight);
+        if (capture) {
+            // Present the captured full-resolution frame to the caller's target (window or record FBO).
+            copyTextureTo(frames_[frameWrite_].color, targetFbo, targetWidth, targetHeight);
+            currentCaptured_ = true;
+            lastFrameCaptured_ = true;
+        }
+        return true;
+    }
+
     // ---- pass 1: Catmull-Rom upscale (+ temporal accumulation, DLSS 5 path) ----
     const bool temporalOk = temporal && accum_[0].fbo != 0 && accum_[1].fbo != 0;
     const bool historyValid = temporalOk && accumValid_ && accum_[accumWrite_ ^ 1].width == outW_ && accum_[accumWrite_ ^ 1].height == outH_;
+    const bool wantSharpen = sharpen && settings_.sharpness > 0.0f;
+    // With neither temporal ping-pong nor sharpening needing an intermediate, the upscale pass
+    // writes the final picture directly (the captured frame, or the caller's window/record target),
+    // saving the resolved_ intermediate and one full-size copy.
+    const bool directUpscale = !temporalOk && !wantSharpen;
     Target& upscaleTarget = temporalOk ? accum_[accumWrite_] : resolved_;
-    if (upscaleTarget.fbo == 0) return false;
+    const gl::GLuint upscaleFbo = directUpscale ? finalFbo : upscaleTarget.fbo;
+    if (!directUpscale && upscaleFbo == 0) return false;
 
     float transform[16];
     std::memcpy(transform, historyTransform_, sizeof(transform));
@@ -587,19 +759,27 @@ bool PostProcessPipeline::runWorldPass(gl::GLuint sourceTexture, int sourceWidth
         transform[9] += (prevJitterY_ - jitterY_) / static_cast<float>(outH_);
     }
 
-    gl::BindFramebuffer(gl::FRAMEBUFFER, upscaleTarget.fbo);
-    gl::Viewport(0, 0, outW_, outH_);
+    const bool depthValid = historyValid && prevDepthTex != 0 && curDepthTex != 0;
+    gl::BindFramebuffer(gl::FRAMEBUFFER, upscaleFbo);
+    gl::Viewport(0, 0, targetWidth, targetHeight);
     upscaleProg_.use();
     gl::ActiveTexture(gl::TEXTURE0);
     gl::BindTexture(gl::TEXTURE_2D, sourceTexture);
     gl::ActiveTexture(gl::TEXTURE1);
     gl::BindTexture(gl::TEXTURE_2D, historyValid ? accum_[accumWrite_ ^ 1].color : 0);
-    if (const gl::GLint loc = upscaleProg_.uniform("uSource"); loc >= 0) gl::Uniform1i(loc, 0);
-    if (const gl::GLint loc = upscaleProg_.uniform("uSourceSize"); loc >= 0) gl::Uniform2f(loc, static_cast<float>(sourceWidth), static_cast<float>(sourceHeight));
-    if (const gl::GLint loc = upscaleProg_.uniform("uHistory"); loc >= 0) gl::Uniform1i(loc, 1);
-    if (const gl::GLint loc = upscaleProg_.uniform("uHistoryValid"); loc >= 0) gl::Uniform1f(loc, historyValid ? 1.0f : 0.0f);
-    if (const gl::GLint loc = upscaleProg_.uniform("uHistoryBlend"); loc >= 0) gl::Uniform1f(loc, historyValid ? kTemporalHistoryBlend : 0.0f);
-    if (const gl::GLint loc = upscaleProg_.uniform("uHistoryTransform"); loc >= 0) gl::UniformMatrix4fv(loc, 1, gl::FALSE_, transform);
+    gl::ActiveTexture(kTexture2);
+    gl::BindTexture(gl::TEXTURE_2D, depthValid ? prevDepthTex : 0);
+    gl::ActiveTexture(kTexture3);
+    gl::BindTexture(gl::TEXTURE_2D, depthValid ? curDepthTex : 0);
+    if (upscaleU_.source >= 0) gl::Uniform1i(upscaleU_.source, 0);
+    if (upscaleU_.sourceSize >= 0) gl::Uniform2f(upscaleU_.sourceSize, static_cast<float>(sourceWidth), static_cast<float>(sourceHeight));
+    if (upscaleU_.history >= 0) gl::Uniform1i(upscaleU_.history, 1);
+    if (upscaleU_.historyValid >= 0) gl::Uniform1f(upscaleU_.historyValid, historyValid ? 1.0f : 0.0f);
+    if (upscaleU_.historyBlend >= 0) gl::Uniform1f(upscaleU_.historyBlend, historyValid ? kTemporalHistoryBlend : 0.0f);
+    if (upscaleU_.historyTransform >= 0) gl::UniformMatrix4fv(upscaleU_.historyTransform, 1, gl::FALSE_, transform);
+    if (upscaleU_.prevDepth >= 0) gl::Uniform1i(upscaleU_.prevDepth, 2);
+    if (upscaleU_.curDepth >= 0) gl::Uniform1i(upscaleU_.curDepth, 3);
+    if (upscaleU_.depthValid >= 0) gl::Uniform1f(upscaleU_.depthValid, depthValid ? 1.0f : 0.0f);
     drawFullscreen();
     gl::UseProgram(0);
     resetTextureUnits();
@@ -610,32 +790,29 @@ bool PostProcessPipeline::runWorldPass(gl::GLuint sourceTexture, int sourceWidth
         accumValid_ = true;
     }
 
-    // ---- pass 2: RCAS-style sharpening (into the frame history if frame generation captures) ----
-    const gl::GLuint sharpenFbo = capture ? frames_[frameWrite_].fbo : targetFbo;
-    if (sharpenFbo == 0 && capture) return false;
-    gl::BindFramebuffer(gl::FRAMEBUFFER, sharpenFbo);
-    gl::Viewport(0, 0, targetWidth, targetHeight);
-    rcasProg_.use();
-    gl::ActiveTexture(gl::TEXTURE0);
-    gl::BindTexture(gl::TEXTURE_2D, upscaledTexture);
-    if (const gl::GLint loc = rcasProg_.uniform("uSource"); loc >= 0) gl::Uniform1i(loc, 0);
-    if (const gl::GLint loc = rcasProg_.uniform("uTargetSize"); loc >= 0) gl::Uniform2f(loc, static_cast<float>(targetWidth), static_cast<float>(targetHeight));
-    if (const gl::GLint loc = rcasProg_.uniform("uSharpness"); loc >= 0) gl::Uniform1f(loc, sharpen ? settings_.sharpness : 0.0f);
-    drawFullscreen();
-    gl::UseProgram(0);
-    resetTextureUnits();
-
-    if (capture) {
-        // Present the captured full-resolution frame to the caller's target (window or record FBO).
-        gl::BindFramebuffer(gl::FRAMEBUFFER, targetFbo);
+    if (directUpscale) {
+        // pass 1 wrote the final picture already
+    } else if (wantSharpen) {
+        // ---- pass 2: RCAS-style sharpening into the final destination ----
+        gl::BindFramebuffer(gl::FRAMEBUFFER, finalFbo);
         gl::Viewport(0, 0, targetWidth, targetHeight);
-        copyProg_.use();
+        rcasProg_.use();
         gl::ActiveTexture(gl::TEXTURE0);
-        gl::BindTexture(gl::TEXTURE_2D, frames_[frameWrite_].color);
-        if (const gl::GLint loc = copyProg_.uniform("uSource"); loc >= 0) gl::Uniform1i(loc, 0);
+        gl::BindTexture(gl::TEXTURE_2D, upscaledTexture);
+        if (rcasU_.source >= 0) gl::Uniform1i(rcasU_.source, 0);
+        if (rcasU_.targetSize >= 0) gl::Uniform2f(rcasU_.targetSize, static_cast<float>(targetWidth), static_cast<float>(targetHeight));
+        if (rcasU_.sharpness >= 0) gl::Uniform1f(rcasU_.sharpness, settings_.sharpness);
         drawFullscreen();
         gl::UseProgram(0);
         resetTextureUnits();
+    } else {
+        // Temporal accumulation without sharpening: hand the accumulated picture to the destination.
+        copyTextureTo(upscaledTexture, finalFbo, targetWidth, targetHeight);
+    }
+
+    if (capture) {
+        // Present the captured full-resolution frame to the caller's target (window or record FBO).
+        copyTextureTo(frames_[frameWrite_].color, targetFbo, targetWidth, targetHeight);
         currentCaptured_ = true;
         lastFrameCaptured_ = true;
     }
@@ -647,11 +824,19 @@ void PostProcessPipeline::resolveWorldToOutput(gl::GLuint targetFbo) {
     const bool upscale = settings_.upscaling || settings_.dlss5 || internalW_ != outW_ || internalH_ != outH_;
     const bool temporal = settings_.temporalAccumulation && upscale;
     const bool capture = settings_.frameGeneration;
-    runWorldPass(scene_.color, internalW_, internalH_, targetFbo, outW_, outH_, temporal, upscale, capture);
+    const gl::GLuint prevDepth = depthCount_ >= 1 && depthHist_[depthWrite_ ^ 1].depth != 0 ? depthHist_[depthWrite_ ^ 1].depth : 0;
+    const gl::GLuint curDepth = scene_.depth;
+    const bool ok = runWorldPass(scene_.color, internalW_, internalH_, targetFbo, outW_, outH_, upscale, temporal, upscale, capture, prevDepth, curDepth);
+    if (!ok) return;
+    // Keep this frame's depth for the next frame's temporal disocclusion test and for the generated
+    // frames drawn right after this (both the previous and the current depth stay in the ring).
+    storeSceneDepth(targetFbo);
     if (jitterSet_) {
         prevJitterX_ = jitterX_;
         prevJitterY_ = jitterY_;
     }
+    frameJitter_[frameWrite_][0] = jitterSet_ ? jitterX_ : 0.0f;
+    frameJitter_[frameWrite_][1] = jitterSet_ ? jitterY_ : 0.0f;
 }
 
 void PostProcessPipeline::upscaleSourceToOutput(gl::GLuint sourceTexture, int sourceWidth, int sourceHeight, gl::GLuint targetFbo) {
@@ -659,47 +844,41 @@ void PostProcessPipeline::upscaleSourceToOutput(gl::GLuint sourceTexture, int so
     const bool upscale = settings_.upscaling || settings_.dlss5 || sourceWidth != outW_ || sourceHeight != outH_;
     const bool temporal = settings_.temporalAccumulation && upscale;
     const bool capture = settings_.frameGeneration;
-    runWorldPass(sourceTexture, sourceWidth, sourceHeight, targetFbo, outW_, outH_, temporal, upscale, capture);
+    // A shader pack's picture has no scene depth: drop the internal history so stale native depth
+    // is never compared against pack colours (setDepthTextures() still overrides for frame gen).
+    depthWrite_ = 0;
+    depthCount_ = 0;
+    const bool ok = runWorldPass(sourceTexture, sourceWidth, sourceHeight, targetFbo, outW_, outH_, upscale, temporal, upscale, capture, 0, 0);
+    if (!ok) return;
     if (jitterSet_) {
         prevJitterX_ = jitterX_;
         prevJitterY_ = jitterY_;
     }
+    frameJitter_[frameWrite_][0] = jitterSet_ ? jitterX_ : 0.0f;
+    frameJitter_[frameWrite_][1] = jitterSet_ ? jitterY_ : 0.0f;
 }
 
 void PostProcessPipeline::captureFrame(gl::GLuint outputTexture) {
     if (!active_ || !settings_.frameGeneration || outputTexture == 0 || frames_[frameWrite_].fbo == 0) return;
-    gl::Disable(gl::DEPTH_TEST);
-    gl::Disable(gl::CULL_FACE);
-    gl::Disable(gl::BLEND);
-    gl::Disable(gl::SCISSOR_TEST);
-    gl::BindFramebuffer(gl::FRAMEBUFFER, frames_[frameWrite_].fbo);
-    gl::Viewport(0, 0, outW_, outH_);
-    copyProg_.use();
-    gl::ActiveTexture(gl::TEXTURE0);
-    gl::BindTexture(gl::TEXTURE_2D, outputTexture);
-    if (const gl::GLint loc = copyProg_.uniform("uSource"); loc >= 0) gl::Uniform1i(loc, 0);
-    drawFullscreen();
-    gl::UseProgram(0);
-    resetTextureUnits();
+    copyTextureTo(outputTexture, frames_[frameWrite_].fbo, outW_, outH_);
     currentCaptured_ = true;
     lastFrameCaptured_ = true;
+    // The caller's depth is unknown: no internal depth history for this frame.
+    depthWrite_ = 0;
+    depthCount_ = 0;
+    frameJitter_[frameWrite_][0] = jitterSet_ ? jitterX_ : 0.0f;
+    frameJitter_[frameWrite_][1] = jitterSet_ ? jitterY_ : 0.0f;
 }
 
 void PostProcessPipeline::presentCapturedFrame(gl::GLuint targetFbo) {
     if (!active_ || !currentCaptured_ || frames_[frameWrite_].fbo == 0) return;
-    gl::Disable(gl::DEPTH_TEST);
-    gl::Disable(gl::CULL_FACE);
-    gl::Disable(gl::BLEND);
-    gl::Disable(gl::SCISSOR_TEST);
-    gl::BindFramebuffer(gl::FRAMEBUFFER, targetFbo);
-    gl::Viewport(0, 0, outW_, outH_);
-    copyProg_.use();
-    gl::ActiveTexture(gl::TEXTURE0);
-    gl::BindTexture(gl::TEXTURE_2D, frames_[frameWrite_].color);
-    if (const gl::GLint loc = copyProg_.uniform("uSource"); loc >= 0) gl::Uniform1i(loc, 0);
-    drawFullscreen();
-    gl::UseProgram(0);
-    resetTextureUnits();
+    copyTextureTo(frames_[frameWrite_].color, targetFbo, outW_, outH_);
+}
+
+int PostProcessPipeline::takeGeneratedFrameCount() {
+    if (!generatedFrameReady()) return 0;
+    const float multiplier = clampFrameGenerationMultiplier(settings_.frameGenerationMultiplier);
+    return takeFrameGenerationCount(multiplier, genCredit_);
 }
 
 bool PostProcessPipeline::renderGeneratedFrame(gl::GLuint targetFbo, float alpha) {
@@ -716,27 +895,45 @@ bool PostProcessPipeline::renderGeneratedFrame(gl::GLuint targetFbo, float alpha
     gl::Viewport(0, 0, outW_, outH_);
     frameGenProg_.use();
 
-    const bool depthValid = prevDepthTex_ != 0 && curDepthTex_ != 0;
+    // Explicit setDepthTextures() wins; otherwise the native scene path uses its own depth ring:
+    // depthHist_[depthWrite_ ^ 1] is the current frame's scene depth (stored after resolve) and
+    // depthHist_[depthWrite_] the previous frame's. The pack path has neither, unless overridden.
+    const bool explicitDepth = prevDepthTex_ != 0 && curDepthTex_ != 0;
+    const bool internalDepth = depthCount_ >= 2 && depthHist_[depthWrite_].depth != 0 && depthHist_[depthWrite_ ^ 1].depth != 0;
+    const bool depthValid = explicitDepth || internalDepth;
+    const gl::GLuint prevDepth = explicitDepth ? prevDepthTex_ : (internalDepth ? depthHist_[depthWrite_].depth : 0);
+    const gl::GLuint curDepth = explicitDepth ? curDepthTex_ : (internalDepth ? depthHist_[depthWrite_ ^ 1].depth : 0);
     gl::ActiveTexture(gl::TEXTURE0);
     gl::BindTexture(gl::TEXTURE_2D, cur.color);
     gl::ActiveTexture(gl::TEXTURE1);
     gl::BindTexture(gl::TEXTURE_2D, prev.color);
     gl::ActiveTexture(kTexture2);
-    gl::BindTexture(gl::TEXTURE_2D, depthValid ? prevDepthTex_ : prev.color);
+    gl::BindTexture(gl::TEXTURE_2D, depthValid ? prevDepth : prev.color);
     gl::ActiveTexture(kTexture3);
-    gl::BindTexture(gl::TEXTURE_2D, depthValid ? curDepthTex_ : cur.color);
+    gl::BindTexture(gl::TEXTURE_2D, depthValid ? curDepth : cur.color);
+
+    // Reprojection with the camera delta; when the frames were sub-pixel jittered, the same
+    // (previous - current) jitter correction the temporal upscale uses re-aligns the previous frame.
+    float genTransform[16];
+    std::memcpy(genTransform, historyTransform_, sizeof(genTransform));
+    if (settings_.jitterAware && outW_ > 0 && outH_ > 0) {
+        const float curJx = frameJitter_[frameWrite_][0], curJy = frameJitter_[frameWrite_][1];
+        const float prevJx = frameJitter_[frameWrite_ ^ 1][0], prevJy = frameJitter_[frameWrite_ ^ 1][1];
+        genTransform[8] += (prevJx - curJx) / static_cast<float>(outW_);
+        genTransform[9] += (prevJy - curJy) / static_cast<float>(outH_);
+    }
 
     const float clampedAlpha = std::clamp(alpha, 0.0f, 1.0f);
-    if (const gl::GLint loc = frameGenProg_.uniform("uCur"); loc >= 0) gl::Uniform1i(loc, 0);
-    if (const gl::GLint loc = frameGenProg_.uniform("uPrev"); loc >= 0) gl::Uniform1i(loc, 1);
-    if (const gl::GLint loc = frameGenProg_.uniform("uPrevDepth"); loc >= 0) gl::Uniform1i(loc, 2);
-    if (const gl::GLint loc = frameGenProg_.uniform("uCurDepth"); loc >= 0) gl::Uniform1i(loc, 3);
-    if (const gl::GLint loc = frameGenProg_.uniform("uDepthValid"); loc >= 0) gl::Uniform1f(loc, depthValid ? 1.0f : 0.0f);
-    if (const gl::GLint loc = frameGenProg_.uniform("uAlpha"); loc >= 0) gl::Uniform1f(loc, clampedAlpha);
+    if (frameGenU_.cur >= 0) gl::Uniform1i(frameGenU_.cur, 0);
+    if (frameGenU_.prev >= 0) gl::Uniform1i(frameGenU_.prev, 1);
+    if (frameGenU_.prevDepth >= 0) gl::Uniform1i(frameGenU_.prevDepth, 2);
+    if (frameGenU_.curDepth >= 0) gl::Uniform1i(frameGenU_.curDepth, 3);
+    if (frameGenU_.depthValid >= 0) gl::Uniform1f(frameGenU_.depthValid, depthValid ? 1.0f : 0.0f);
+    if (frameGenU_.alpha >= 0) gl::Uniform1f(frameGenU_.alpha, clampedAlpha);
     const bool reproject = hasCamera_ || hasHistoryTransform_;
-    if (const gl::GLint loc = frameGenProg_.uniform("uUseReproj"); loc >= 0) gl::Uniform1f(loc, reproject ? 1.0f : 0.0f);
-    if (const gl::GLint loc = frameGenProg_.uniform("uHistoryTransform"); loc >= 0) gl::UniformMatrix4fv(loc, 1, gl::FALSE_, historyTransform_);
-    if (const gl::GLint loc = frameGenProg_.uniform("uFrameSize"); loc >= 0) gl::Uniform2f(loc, static_cast<float>(outW_), static_cast<float>(outH_));
+    if (frameGenU_.useReproj >= 0) gl::Uniform1f(frameGenU_.useReproj, reproject ? 1.0f : 0.0f);
+    if (frameGenU_.historyTransform >= 0) gl::UniformMatrix4fv(frameGenU_.historyTransform, 1, gl::FALSE_, genTransform);
+    if (frameGenU_.frameSize >= 0) gl::Uniform2f(frameGenU_.frameSize, static_cast<float>(outW_), static_cast<float>(outH_));
     drawFullscreen();
     gl::UseProgram(0);
     resetTextureUnits();
@@ -792,6 +989,11 @@ void PostProcessPipeline::discardHistory() {
     swappedThisFrame_ = false;
     prevWantsFrameGen_ = false;
     prevWantsTemporal_ = false;
+    genCredit_ = 0.0f;
+    depthWrite_ = 0;
+    depthCount_ = 0;
+    frameJitter_[0][0] = frameJitter_[0][1] = frameJitter_[1][0] = frameJitter_[1][1] = 0.0f;
+    prevJitterX_ = prevJitterY_ = 0.0f;
 }
 
 void PostProcessPipeline::reset() {
@@ -801,6 +1003,8 @@ void PostProcessPipeline::reset() {
     destroyTarget(accum_[1]);
     destroyTarget(frames_[0]);
     destroyTarget(frames_[1]);
+    destroyTarget(depthHist_[0]);
+    destroyTarget(depthHist_[1]);
     if (vao_ != 0) {
         gl::DeleteVertexArrays(1, &vao_);
         vao_ = 0;
@@ -809,6 +1013,10 @@ void PostProcessPipeline::reset() {
     rcasProg_ = ShaderProgram();
     copyProg_ = ShaderProgram();
     frameGenProg_ = ShaderProgram();
+    upscaleU_ = UpscaleUniforms{};
+    rcasU_ = RcasUniforms{};
+    copyU_ = CopyUniforms{};
+    frameGenU_ = FrameGenUniforms{};
     shadersReady_ = false;
     shaderFailed_ = false;
     active_ = false;
@@ -826,6 +1034,11 @@ void PostProcessPipeline::reset() {
     swappedThisFrame_ = false;
     prevWantsFrameGen_ = false;
     prevWantsTemporal_ = false;
+    genCredit_ = 0.0f;
+    prevMultiplier_ = kDefaultFrameGenerationMultiplier;
+    frameJitter_[0][0] = frameJitter_[0][1] = frameJitter_[1][0] = frameJitter_[1][1] = 0.0f;
+    depthWrite_ = 0;
+    depthCount_ = 0;
     hasCamera_ = false;
     hasHistoryTransform_ = false;
     for (int i = 0; i < 16; ++i) historyTransform_[i] = i % 5 == 0 ? 1.0f : 0.0f;

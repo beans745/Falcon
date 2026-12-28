@@ -131,6 +131,7 @@ struct GameOptions {
     UpscalingMode upscalingMode = UpscalingMode::Off;  // "Upscaling": Off, Quality (77%), Balanced (67%), Performance (58%), Ultra Performance (50%)
     int upscalingSharpness = 50;          // 0..100 RCAS-style sharpening applied after upscaling
     bool frameGeneration = false;         // "Frame Generation": generated in-between frames
+    float frameGenerationMultiplier = 2.0f;  // "Frame Generation Multiplier": presented frames per rendered frame, 1.5..12.0 (2.0 = one generated frame)
     bool dlss5Experimental = false;       // "DLSS 5 (Experimental)": temporal accumulation + jitter-aware upscaling + frame generation
 
     // ---- video: quality and performance (the 17 options a graphics preset sets, then the preset) ----

@@ -6,6 +6,8 @@
 #include "falcon/gfx/post_process_config.hpp"
 
 #include <cmath>
+#include <limits>
+#include <utility>
 
 void test_post_process_pipeline_helpers() {
     using namespace falcon;
@@ -95,6 +97,118 @@ void test_post_process_pipeline_helpers() {
     // A singular current matrix is rejected.
     float singular[16] = {};
     CHECK(!composeHistoryTransform(identity, singular, history));
+
+    // ---- frame generation multiplier clamping ----
+    CHECK(near(clampFrameGenerationMultiplier(2.0f), 2.0f));
+    CHECK(near(clampFrameGenerationMultiplier(1.5f), 1.5f));
+    CHECK(near(clampFrameGenerationMultiplier(12.0f), 12.0f));
+    CHECK(near(clampFrameGenerationMultiplier(0.1f), 1.5f));
+    CHECK(near(clampFrameGenerationMultiplier(-5.0f), 1.5f));
+    CHECK(near(clampFrameGenerationMultiplier(25.0f), 12.0f));
+    const float nanValue = std::nanf("");
+    CHECK(near(clampFrameGenerationMultiplier(nanValue), 2.0f));
+    const float infValue = std::numeric_limits<float>::infinity();
+    CHECK(near(clampFrameGenerationMultiplier(infValue), 2.0f));
+
+    // ---- fractional generated-frame schedule ----
+    // 1.5x alternates 0, 1, 0, 1... and averages 0.5 generated frames per rendered frame.
+    float credit = 0.0f;
+    int previous = -1;
+    int total = 0;
+    for (int i = 0; i < 10; ++i) {
+        const int count = takeFrameGenerationCount(1.5f, credit);
+        CHECK(count == 0 || count == 1);
+        if (previous >= 0) CHECK(count != previous);
+        previous = count;
+        total += count;
+        CHECK(credit >= -1e-5f && credit < 1.0f);
+    }
+    CHECK(total == 5);
+    // Whole-number multipliers emit a constant count every rendered frame.
+    for (const auto& [multiplier, expected] : {std::pair<float, int>{2.0f, 1}, {3.0f, 2}, {12.0f, 11}}) {
+        float c = 0.0f;
+        for (int i = 0; i < 25; ++i) {
+            const int count = takeFrameGenerationCount(multiplier, c);
+            CHECK(count == expected);
+            CHECK(c >= -1e-5f && c < 1.0f);
+        }
+    }
+    // Fractional multipliers (half steps) stay in 0..11, keep the credit bounded, and average
+    // (M - 1) generated frames per rendered frame over time.
+    for (const float multiplier : {1.5f, 2.5f, 3.5f, 4.5f, 7.5f, 11.5f, 12.0f}) {
+        float c = 0.0f;
+        long long emitted = 0;
+        for (int i = 0; i < 2000; ++i) {
+            const int count = takeFrameGenerationCount(multiplier, c);
+            CHECK(count >= 0 && count <= kMaxGeneratedFramesPerFrame);
+            emitted += count;
+            CHECK(c >= -1e-5f && c < 1.0f);
+        }
+        const double average = static_cast<double>(emitted) / 2000.0;
+        CHECK(std::abs(average - (static_cast<double>(multiplier) - 1.0)) < 0.01);
+    }
+    // Bounds: an absurd multiplier still emits at most 11; a damaged credit is recovered.
+    {
+        float c = 0.0f;
+        CHECK(takeFrameGenerationCount(99.0f, c) == 11);
+        CHECK(c >= 0.0f && c < 1.0f);
+        c = -3.0f;
+        CHECK(takeFrameGenerationCount(2.0f, c) == 1);
+        c = std::numeric_limits<float>::quiet_NaN();
+        CHECK(takeFrameGenerationCount(2.0f, c) == 1);
+        CHECK(c >= 0.0f && c < 1.0f);
+    }
+
+    // ---- generated-frame blend alphas: (i + 1) / (K + 1) ----
+    CHECK(near(generatedFrameAlpha(0, 1), 0.5f));
+    CHECK(near(generatedFrameAlpha(0, 3), 0.25f));
+    CHECK(near(generatedFrameAlpha(1, 3), 0.5f));
+    CHECK(near(generatedFrameAlpha(2, 3), 0.75f));
+    CHECK(near(generatedFrameAlpha(0, 11), 1.0f / 12.0f));
+    CHECK(near(generatedFrameAlpha(10, 11), 11.0f / 12.0f));
+    CHECK(near(generatedFrameAlpha(0, 0), 0.5f));  // no generated frames: natural midpoint
+    for (int count = 1; count <= kMaxGeneratedFramesPerFrame; ++count) {
+        float last = 0.0f;
+        for (int i = 0; i < count; ++i) {
+            const float alpha = generatedFrameAlpha(i, count);
+            CHECK(alpha > last && alpha < 1.0f);
+            last = alpha;
+        }
+    }
+
+    // ---- Halton(2,3) sub-pixel jitter ----
+    CHECK(near(haltonSequence(0, 2), 0.0f));
+    CHECK(near(haltonSequence(1, 2), 0.5f));
+    CHECK(near(haltonSequence(2, 2), 0.25f));
+    CHECK(near(haltonSequence(3, 2), 0.75f));
+    CHECK(near(haltonSequence(4, 2), 0.125f));
+    CHECK(near(haltonSequence(1, 3), 1.0f / 3.0f));
+    CHECK(near(haltonSequence(2, 3), 2.0f / 3.0f));
+    CHECK(near(haltonSequence(3, 3), 1.0f / 9.0f));
+    CHECK(near(haltonSequence(4, 3), 4.0f / 9.0f));
+    // The jitter offset is Halton - 0.5, so it lies in [-0.5, 0.5) output pixels and the first
+    // step sits at (0, -1/6); later steps spread over both axes.
+    float jx = 0.0f, jy = 0.0f;
+    haltonJitterPixels(1, jx, jy);
+    CHECK(near(jx, 0.0f) && near(jy, -1.0f / 6.0f));
+    haltonJitterPixels(2, jx, jy);
+    CHECK(near(jx, -0.25f) && near(jy, 1.0f / 6.0f));
+    bool sawLeft = false, sawRight = false, sawUp = false, sawDown = false;
+    for (int index = 1; index <= 64; ++index) {
+        haltonJitterPixels(index, jx, jy);
+        CHECK(jx >= -0.5f && jx < 0.5f);
+        CHECK(jy >= -0.5f && jy < 0.5f);
+        if (jx < 0.0f) sawLeft = true;
+        if (jx > 0.0f) sawRight = true;
+        if (jy < 0.0f) sawDown = true;
+        if (jy > 0.0f) sawUp = true;
+    }
+    CHECK(sawLeft && sawRight && sawUp && sawDown);
+    // Output pixels -> NDC: 2 * px / size (full output spans 2 NDC units).
+    CHECK(near(outputPixelJitterToNdc(0.5f, 1920), 1.0f / 1920.0f));
+    CHECK(near(outputPixelJitterToNdc(-0.5f, 1080), -1.0f / 1080.0f));
+    CHECK(near(outputPixelJitterToNdc(0.25f, 1280), 0.5f / 1280.0f));
+    CHECK(near(outputPixelJitterToNdc(0.25f, 0), 0.0f));
 }
 
 void test_post_process_options() {
@@ -105,15 +219,26 @@ void test_post_process_options() {
     CHECK(defaults.upscalingMode == UpscalingMode::Off);
     CHECK(defaults.upscalingSharpness == 50);
     CHECK(!defaults.frameGeneration && !defaults.dlss5Experimental);
+    CHECK(near(defaults.frameGenerationMultiplier, 2.0f));
     const PostProcessSettings defaultSettings =
         resolvePostProcessSettings(defaults.upscalingMode, defaults.upscalingSharpness, defaults.frameGeneration, defaults.dlss5Experimental);
     CHECK(!defaultSettings.upscaling && !defaultSettings.frameGeneration && !defaultSettings.dlss5);
+    CHECK(near(defaultSettings.frameGenerationMultiplier, 2.0f));  // 5th argument defaults to 2.0x
+
+    // ---- frame generation multiplier resolution / clamping ----
+    CHECK(near(resolvePostProcessSettings(UpscalingMode::Off, 50, true, false, 1.5f).frameGenerationMultiplier, 1.5f));
+    CHECK(near(resolvePostProcessSettings(UpscalingMode::Off, 50, true, false, 12.0f).frameGenerationMultiplier, 12.0f));
+    CHECK(near(resolvePostProcessSettings(UpscalingMode::Off, 50, true, false, 0.5f).frameGenerationMultiplier, 1.5f));
+    CHECK(near(resolvePostProcessSettings(UpscalingMode::Off, 50, true, false, 40.0f).frameGenerationMultiplier, 12.0f));
+    CHECK(near(resolvePostProcessSettings(UpscalingMode::Off, 50, true, false, std::nanf("")).frameGenerationMultiplier, 2.0f));
+    CHECK(near(resolvePostProcessSettings(UpscalingMode::Quality, 50, true, false, 3.5f).frameGenerationMultiplier, 3.5f));
 
     // Round trip through the options file.
     GameOptions changed;
     changed.upscalingMode = UpscalingMode::Balanced;
     changed.upscalingSharpness = 73;
     changed.frameGeneration = true;
+    changed.frameGenerationMultiplier = 3.5f;
     changed.dlss5Experimental = true;
     OptionsFile file;
     changed.save(file);
@@ -121,19 +246,33 @@ void test_post_process_options() {
     CHECK(saved.find("upscalingMode") != std::string::npos);
     CHECK(saved.find("upscalingSharpness") != std::string::npos);
     CHECK(saved.find("frameGeneration") != std::string::npos);
+    CHECK(saved.find("frameGenerationMultiplier:3.5000") != std::string::npos);
     CHECK(saved.find("dlss5Experimental") != std::string::npos);
     GameOptions back;
     back.load(OptionsFile::parse(saved));
     CHECK(back.upscalingMode == UpscalingMode::Balanced);
     CHECK(back.upscalingSharpness == 73);
     CHECK(back.frameGeneration && back.dlss5Experimental);
+    CHECK(near(back.frameGenerationMultiplier, 3.5f));
     const PostProcessSettings backSettings =
-        resolvePostProcessSettings(back.upscalingMode, back.upscalingSharpness, back.frameGeneration, back.dlss5Experimental);
+        resolvePostProcessSettings(back.upscalingMode, back.upscalingSharpness, back.frameGeneration, back.dlss5Experimental, back.frameGenerationMultiplier);
     CHECK(backSettings.dlss5 && backSettings.upscaling && backSettings.upscalingMode == UpscalingMode::Balanced);
     CHECK(backSettings.frameGeneration && backSettings.temporalAccumulation && backSettings.jitterAware);
     CHECK(near(backSettings.sharpness, 0.73f));
+    CHECK(near(backSettings.frameGenerationMultiplier, 3.5f));
     const RenderSize backInternal = computeRenderSize(1920, 1080, backSettings.upscalingMode);
     CHECK(backInternal.width == 1286 && backInternal.height == 724);
+
+    // Half-step multipliers (the slider's 3..24 indices / 2) all survive the round trip.
+    for (int step = 3; step <= 24; ++step) {
+        GameOptions halfStep;
+        halfStep.frameGenerationMultiplier = static_cast<float>(step) / 2.0f;
+        OptionsFile halfFile;
+        halfStep.save(halfFile);
+        GameOptions halfBack;
+        halfBack.load(OptionsFile::parse(halfFile.toString()));
+        CHECK(near(halfBack.frameGenerationMultiplier, static_cast<float>(step) / 2.0f));
+    }
 
     // Damaged or out-of-range values fall back to defaults or clamp instead of breaking anything.
     GameOptions safe;
@@ -141,10 +280,24 @@ void test_post_process_options() {
     CHECK(safe.upscalingMode == UpscalingMode::Off);  // out of range keeps the default
     CHECK(safe.upscalingSharpness == 100);
     CHECK(!safe.frameGeneration && safe.dlss5Experimental);  // a damaged bool keeps the default (off)
+    CHECK(near(safe.frameGenerationMultiplier, 2.0f));  // missing key keeps the 2.0x default
     safe.load(OptionsFile::parse("upscalingMode:2\nupscalingSharpness:-20\nframeGeneration:false\ndlss5Experimental:false\n"));
     CHECK(safe.upscalingMode == UpscalingMode::Balanced);
     CHECK(safe.upscalingSharpness == 0);
     CHECK(!safe.frameGeneration && !safe.dlss5Experimental);
+    // Multiplier damage: out-of-range clamps to 1.5..12, unparsable falls back to 2.0.
+    safe.load(OptionsFile::parse("frameGenerationMultiplier:0.25\n"));
+    CHECK(near(safe.frameGenerationMultiplier, 1.5f));
+    safe.load(OptionsFile::parse("frameGenerationMultiplier:999\n"));
+    CHECK(near(safe.frameGenerationMultiplier, 12.0f));
+    safe.load(OptionsFile::parse("frameGenerationMultiplier:-4\n"));
+    CHECK(near(safe.frameGenerationMultiplier, 1.5f));
+    GameOptions bogusMul;
+    bogusMul.load(OptionsFile::parse("frameGenerationMultiplier:bogus\n"));
+    CHECK(near(bogusMul.frameGenerationMultiplier, 2.0f));  // unparsable text keeps the default
+    GameOptions nanMul;
+    nanMul.load(OptionsFile::parse("frameGenerationMultiplier:nan\n"));
+    CHECK(near(nanMul.frameGenerationMultiplier, 2.0f));  // NaN falls back to the default
     // DLSS 5 saved alone still resolves to a working upscale + frame generation configuration.
     GameOptions dlssOnly;
     dlssOnly.load(OptionsFile::parse("dlss5Experimental:true\n"));

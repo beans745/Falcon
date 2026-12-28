@@ -15,15 +15,18 @@ namespace falcon {
 //
 // This is NOT NVIDIA DLSS. "DLSS 5 (Experimental)" is Falcon's own approximation built from
 // ordinary GLSL passes: an upscale with temporal accumulation against a camera-delta reprojected
-// history (and optional sub-pixel jitter compensation), followed by RCAS-style sharpening, plus
-// generated in-between frames interpolated from the previous and current full-resolution world
-// frames. It does not read or write NVIDIA's SDK, drivers or motion vectors. Expect ghosting on
-// fast motion and disocclusions; generated frames are visual approximations only and never carry
-// the HUD or menus.
+// history (with sub-pixel jitter compensation, depth-aware disocclusion rejection and a 3x3
+// neighbourhood clamp), followed by RCAS-style sharpening, plus generated in-between frames
+// interpolated from the previous and current full-resolution world frames. It does not read or
+// write NVIDIA's SDK, drivers or motion vectors. Expect ghosting on fast motion and disocclusions;
+// generated frames are visual approximations only and never carry the HUD or menus.
 //
-// Typical integration (world then HUD, one real frame; optional extra generated frame):
+// Typical integration (world then HUD, one real frame; optional generated frames):
 //
 //   const PostProcessSettings pp = resolvePostProcessSettings(...);
+//   // native world path: sub-pixel jitter before drawing the world (NDC clip offset), and
+//   //   session->setProjectionJitter(2 * jx / fbW, 2 * jy / fbH); pipeline.setJitter(jx, jy);
+//   // pack path (no camera jitter): session->setProjectionJitter(0, 0); pipeline.setJitter(0, 0);
 //   // output size = window framebuffer size (or the --record target size)
 //   if (pipeline.beginFrame(fbW, fbH, pp)) {
 //       pipeline.bindSceneTarget();                        // scene FBO at internal size (RGBA8 + depth24stencil8)
@@ -32,11 +35,14 @@ namespace falcon {
 //       // shader packs that already produce a full picture instead call
 //       //   pipeline.upscaleSourceToOutput(sourceTexture, sourceW, sourceH, targetFbo)
 //       pipeline.resolveWorldToOutput(0);                  // upscale + sharpen world -> window, captured for frame gen
-//       if (pipeline.frameGenerationActive() && pipeline.renderGeneratedFrame(0, 0.5f)) {
+//       const int generated = pipeline.takeGeneratedFrameCount();
+//       for (int i = 0; i < generated; ++i) {
+//           if (!pipeline.renderGeneratedFrame(0, generatedFrameAlpha(i, generated))) break;
 //           drawHud();                                     // HUD/menus drawn over the generated world frame too
 //           window.swapBuffers();                          // the generated in-between frame
-//           pipeline.presentCapturedFrame(0);              // put the real world frame back
 //       }
+//       if (generated > 0) pipeline.presentCapturedFrame(0);  // put the real world frame back
+//       session->noteGeneratedFrames(generated);
 //       drawHud();                                         // real world frame + HUD at native fbW x fbH
 //       window.swapBuffers();
 //   } else {
@@ -99,11 +105,17 @@ public:
     // output size: Catmull-Rom-style 3x3 upscale (with temporal accumulation when enabled) then
     // RCAS-style contrast-adaptive sharpening. With frame generation on, the full-resolution world
     // frame is also stored in the frame history for renderGeneratedFrame()/presentCapturedFrame().
+    // When nothing needs upscaling (frame generation alone at native size) the world picture is
+    // copied straight through, and sharpening is skipped when the sharpness is 0.
+    // The scene depth is kept in an internal depth history (double-buffered) for the temporal
+    // upscale's disocclusion test and for depth-aware frame generation.
     void resolveWorldToOutput(gl::GLuint targetFbo = 0);
 
     // For shader packs and other callers with an existing picture: upscales `sourceTexture`
     // (sourceWidth x sourceHeight) into `targetFbo` with the same filter and sharpening, and
     // captures the result for frame generation. The caller keeps ownership of the texture.
+    // There is no scene depth on this path, so the temporal upscale has no depth test and frame
+    // generation uses depth only when setDepthTextures() was given both textures.
     void upscaleSourceToOutput(gl::GLuint sourceTexture, int sourceWidth, int sourceHeight, gl::GLuint targetFbo = 0);
 
     // Copies a full-resolution world frame texture into the current frame history (for callers that
@@ -124,10 +136,20 @@ public:
     // Draws an in-between frame generated from the previous and the current captured frame into
     // `targetFbo` (0 = window). `alpha` is clamped to [0, 1]: 0 = previous frame, 1 = current
     // frame; 0.5 is the natural midpoint. When camera matrices were given the previous frame is
-    // reprojected with the camera delta; otherwise a small optical-flow-like estimate of local
-    // motion is used. Returns false when there is not yet enough history (first frame after start
-    // or resize), and draws nothing then.
+    // reprojected with the camera delta (including the per-frame sub-pixel jitter correction);
+    // otherwise a small optical-flow-like estimate of local motion is used. With depth available
+    // (the internal scene depth history on the native path, or setDepthTextures() as an override)
+    // the blend backs off where the depths disagree (disocclusion). Returns false when there is not
+    // yet enough history (first frame after start or resize), and draws nothing then.
     bool renderGeneratedFrame(gl::GLuint targetFbo = 0, float alpha = 0.5f);
+
+    // How many generated frames this rendered frame should show: advances the fractional schedule
+    // for the configured multiplier (credit += M - 1, emit floor(credit), keep the remainder; at
+    // most 11). Returns 0 when there is nothing to generate yet (generatedFrameReady() false), so
+    // call it once per frame after resolveWorldToOutput()/upscaleSourceToOutput(), before the
+    // generated-frame loop. The credit resets on history invalidation, size changes, frame
+    // generation toggling and multiplier changes.
+    int takeGeneratedFrameCount();
 
     // Advances the frame history so the captured frame becomes the previous one. beginFrame() does
     // this automatically at the start of the next frame; calling it explicitly marks the swap done
@@ -146,10 +168,12 @@ public:
     // experimental DLSS 5 path jitter-aware (the accumulation shader re-aligns the history).
     void setJitter(float jitterX, float jitterY);
 
-    // Optional depth history for frame generation: depth textures of the previous and the current
-    // frame (sampleable, .r depth). When set, the generated frame backs off from the previous
-    // colour where the depths disagree (disocclusion). When unset, colour and reprojection guide
-    // the blend alone. The pipeline does not own or free these textures.
+    // Optional depth history override for frame generation: depth textures of the previous and
+    // the current frame (sampleable, .r depth). The native scene path supplies its own depth
+    // history automatically (resolveWorldToOutput copies the scene depth); this override takes
+    // priority when both handles are non-zero (e.g. for callers using captureFrame()). When
+    // neither is available, colour and reprojection guide the blend alone. The pipeline does not
+    // own or free these textures.
     void setDepthTextures(gl::GLuint previousDepthTexture, gl::GLuint currentDepthTexture);
 
     // Explicit history transform override (column-major 4x4 holding a 3x3 UV homography in the top
@@ -183,13 +207,38 @@ private:
         bool hasDepth = false;
     };
 
+    // Uniform locations, looked up once when the shaders compile (no glGetUniformLocation per
+    // frame; the 12x generated-frame path runs many draws per second).
+    struct UpscaleUniforms {
+        gl::GLint source = -1, sourceSize = -1, history = -1, historyValid = -1, historyBlend = -1, historyTransform = -1;
+        gl::GLint prevDepth = -1, curDepth = -1, depthValid = -1;
+    };
+    struct RcasUniforms {
+        gl::GLint source = -1, targetSize = -1, sharpness = -1;
+    };
+    struct CopyUniforms {
+        gl::GLint source = -1;
+    };
+    struct FrameGenUniforms {
+        gl::GLint cur = -1, prev = -1, prevDepth = -1, curDepth = -1, depthValid = -1, alpha = -1, useReproj = -1, historyTransform = -1, frameSize = -1;
+    };
+
     bool ensureShaders();
     bool ensureTarget(Target& target, int width, int height, bool withDepth);
     void destroyTarget(Target& target);
     void fail(const char* why);
     void drawFullscreen();
-    bool runWorldPass(gl::GLuint sourceTexture, int sourceWidth, int sourceHeight, gl::GLuint targetFbo, int targetWidth, int targetHeight,
-                      bool temporal, bool sharpen, bool capture);
+    // Copies a texture to `targetFbo` with a fullscreen quad (no filter). Leaves the state
+    // contract (target bound, viewport output size, program 0, units 0..3 unbound, textures off).
+    void copyTextureTo(gl::GLuint texture, gl::GLuint targetFbo, int targetWidth, int targetHeight);
+    // Copies the scene depth into the internal depth-history ring after the upscale pass. Leaves
+    // `targetFbo` bound at the output viewport.
+    void storeSceneDepth(gl::GLuint targetFbo);
+    // Draws the world picture (Catmull-Rom upscale when `upscale`, temporal accumulation when
+    // `temporal`, RCAS when `sharpen`) into `targetFbo`, and when `capture` also stores the
+    // full-resolution frame in frames_[frameWrite_] and presents it to `targetFbo`.
+    bool runWorldPass(gl::GLuint sourceTexture, int sourceWidth, int sourceHeight, gl::GLuint targetFbo, int targetWidth, int targetHeight, bool upscale,
+                      bool temporal, bool sharpen, bool capture, gl::GLuint prevDepthTex, gl::GLuint curDepthTex);
     void bindProgram(const ShaderProgram& program) const;
 
     // GL objects
@@ -198,6 +247,10 @@ private:
     ShaderProgram rcasProg_;
     ShaderProgram copyProg_;
     ShaderProgram frameGenProg_;
+    UpscaleUniforms upscaleU_;
+    RcasUniforms rcasU_;
+    CopyUniforms copyU_;
+    FrameGenUniforms frameGenU_;
     bool shadersReady_ = false;
     bool shaderFailed_ = false;
 
@@ -205,6 +258,7 @@ private:
     Target resolved_;        // full resolution, non-temporal upscale target
     Target accum_[2];        // full resolution ping-pong for temporal accumulation
     Target frames_[2];       // full resolution ping-pong of world frames for frame generation
+    Target depthHist_[2];    // internal resolution ping-pong of scene depth for disocclusion tests
 
     // configuration / per-frame state
     PostProcessSettings settings_;
@@ -227,6 +281,9 @@ private:
     bool swappedThisFrame_ = false;
     bool prevWantsFrameGen_ = false;
     bool prevWantsTemporal_ = false;
+    float genCredit_ = 0.0f;      // fractional generated-frame schedule remainder
+    float prevMultiplier_ = kDefaultFrameGenerationMultiplier;  // last resolved multiplier (change resets credit)
+    float frameJitter_[2][2] = {{0.0f, 0.0f}, {0.0f, 0.0f}};   // sub-pixel jitter of frames_[i] (output pixels)
 
     // reprojection / jitter
     bool hasCamera_ = false;
@@ -236,7 +293,13 @@ private:
     float jitterX_ = 0.0f, jitterY_ = 0.0f;
     float prevJitterX_ = 0.0f, prevJitterY_ = 0.0f;
 
-    // optional depth history for frame generation
+    // internal scene depth history (depthHist_ ring): depthHist_[depthWrite_ ^ 1] is the previous
+    // frame's depth when depthCount_ >= 1; the most recent copy is depthHist_[depthWrite_ ^ 1]
+    // after depthWrite_ flips (and depthCount_ reaches 2 for frame generation to use both).
+    int depthWrite_ = 0;
+    int depthCount_ = 0;
+
+    // optional depth history override for frame generation
     gl::GLuint prevDepthTex_ = 0;
     gl::GLuint curDepthTex_ = 0;
 };
