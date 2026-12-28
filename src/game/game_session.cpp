@@ -927,6 +927,15 @@ bool GameSession::isDown(const char* action) const {
 
 void GameSession::setIrisPipeline(IrisPipeline* pipeline) { renderer_.setIris(pipeline); }
 
+void GameSession::setProjectionJitter(float ndcX, float ndcY) {
+    projectionJitterX_ = ndcX;
+    projectionJitterY_ = ndcY;
+}
+
+void GameSession::noteGeneratedFrames(int count) {
+    if (count > 0) pendingGeneratedFrames_ += count;
+}
+
 IrisFrame GameSession::irisFrame(int framebufferWidth, int framebufferHeight, float seconds, int frameCounter) const {
     const Camera cam = camera();
     IrisFrame frame;
@@ -1021,6 +1030,8 @@ Camera GameSession::camera() const {
         c.z -= forward[2] * distance;
         c.look = look;
     }
+    c.jitterX = projectionJitterX_;
+    c.jitterY = projectionJitterY_;
     return c;
 }
 
@@ -1314,8 +1325,11 @@ void GameSession::update(double dt, bool active, int framebufferWidth, int frame
         systemMemory_ = systemMemory();
         systemMemoryAge_ = 0.0;
     }
+    const int generatedShown = pendingGeneratedFrames_;
+    pendingGeneratedFrames_ = 0;
     fpsAccumulated_ += dt;
     ++fpsFrames_;
+    presentedFrames_ += 1 + std::max(0, generatedShown);
     renderLogAge_ += dt;
     if (ready_ && renderLogAge_ >= 10.0) {  // how the world draws, every ten seconds: what a log of a slow or a crashed run is read for
         renderLogAge_ = 0.0;
@@ -1336,8 +1350,11 @@ void GameSession::update(double dt, bool active, int framebufferWidth, int frame
     if (fpsAccumulated_ >= 0.5) {
         fps_ = fpsFrames_ / fpsAccumulated_;
         frameMillis_ = 1000.0 * fpsAccumulated_ / fpsFrames_;
+        presentedFps_ = presentedFrames_ / fpsAccumulated_;
+        generatedFps_ = static_cast<double>(std::max(0, presentedFrames_ - fpsFrames_)) / fpsAccumulated_;
         fpsAccumulated_ = 0.0;
         fpsFrames_ = 0;
+        presentedFrames_ = 0;
     }
 
     if (static const bool camLog = std::getenv("FALCON_CAM_LOG") != nullptr; camLog && ready_) {  // (a test aid: where the camera is each frame, and how far into the tick)
