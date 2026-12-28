@@ -165,6 +165,10 @@ void endRendering() {
         transitionImage(cmd(), t.colorImage, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         *t.colorLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
+    if (!t.isBackbuffer && t.depthImage != VK_NULL_HANDLE && t.depthLayout != nullptr) {  // (the depth history copy and the temporal upscale sample it)
+        transitionImage(cmd(), t.depthImage, core().depthAspect, VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        *t.depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
     s.renderTarget = Target{};
 }
 

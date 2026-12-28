@@ -107,6 +107,7 @@ struct GlTexture {
 struct GlFramebuffer {
     bool exists = false;
     GLuint colorTexture = 0;
+    GLuint depthTexture = 0;
 };
 
 // ---- programs -----------------------------------------------------------------------------------------------------------------------------------------------
@@ -195,6 +196,7 @@ struct GlState {
     GLuint drawIndirectBuffer = 0;
     GLuint vao = 0;
     GLuint framebuffer = 0;
+    GLuint readFramebuffer = 0;
     GLuint program = 0;
     int activeUnit = 0;
     Unit units[16];
