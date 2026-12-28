@@ -40,6 +40,7 @@ void resetTextureUnits() {
 }
 
 const char* const kFullscreenVertex =
+    "// vk: postfx_fullscreen.vert\n"
     "#version 330 core\n"
     "out vec2 vUv;\n"
     "void main() {\n"
@@ -56,6 +57,7 @@ const char* const kFullscreenVertex =
 // depth history), the blend is reduced where the current and reprojected previous depths disagree
 // (disocclusion: newly revealed or much nearer geometry must not pull in stale history).
 const char* const kUpscaleFragment =
+    "// vk: postfx_upscale.frag\n"
     "#version 330 core\n"
     "in vec2 vUv;\n"
     "uniform sampler2D uSource;\n"
@@ -125,6 +127,7 @@ const char* const kUpscaleFragment =
 // very flat and very high-contrast areas, and clamped to the 3x3 neighbourhood min/max so edges
 // gain crispness without ringing.
 const char* const kRcasFragment =
+    "// vk: postfx_rcas.frag\n"
     "#version 330 core\n"
     "in vec2 vUv;\n"
     "uniform sampler2D uSource;\n"
@@ -156,6 +159,7 @@ const char* const kRcasFragment =
     "}\n";
 
 const char* const kCopyFragment =
+    "// vk: postfx_copy.frag\n"
     "#version 330 core\n"
     "in vec2 vUv;\n"
     "uniform sampler2D uSource;\n"
@@ -171,6 +175,7 @@ const char* const kCopyFragment =
 // optical-flow-like estimate of local motion (luminance gradients between the two frames) shifts
 // the previous sample along the estimated motion.
 const char* const kFrameGenFragment =
+    "// vk: postfx_framegen.frag\n"
     "#version 330 core\n"
     "in vec2 vUv;\n"
     "uniform sampler2D uPrev;\n"
@@ -414,8 +419,7 @@ PostProcessPipeline::~PostProcessPipeline() { reset(); }
 
 bool PostProcessPipeline::available() const {
     if (shaderFailed_) return false;
-    const GfxBackendCaps& caps = gfxCaps();
-    return caps.offscreenTargets && caps.shaderPacks;
+    return gfxCaps().postProcess;
 }
 
 void PostProcessPipeline::fail(const char* why) {
@@ -549,9 +553,8 @@ bool PostProcessPipeline::beginFrame(int outputWidth, int outputHeight, int inte
         return false;
     }
     if (shaderFailed_) return false;
-    const GfxBackendCaps& caps = gfxCaps();
-    if (!caps.offscreenTargets || !caps.shaderPacks) {
-        fail("upscaling and frame generation need the OpenGL renderer's off-screen targets and runtime shaders");
+    if (!gfxCaps().postProcess) {
+        fail("upscaling and frame generation need a renderer with off-screen targets and post-process shaders");
         return false;
     }
     if (!ensureShaders()) {

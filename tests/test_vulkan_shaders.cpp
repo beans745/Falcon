@@ -131,6 +131,56 @@ void testProgram(const Expected& e) {
 }
 
 // std140 puts a float in the room a vec3 leaves, which is what lets the world's uniforms stay small, and the world shader's block is the one the CPU side fills in by name.
+// The post-processing programs (src/gfx/post_process.cpp) share one full-screen vertex twin and each have their own fragment twin.
+void testPostProcessPrograms() {
+    const SpirvBlob* vs = find("postfx_fullscreen.vert");
+    CHECK(vs != nullptr);
+    SpirvInfo v;
+    std::string error;
+    if (vs != nullptr) {
+        CHECK(falcon::vulkan::reflectSpirv(vs->words, vs->wordCount, v, error));
+        CHECK(v.samplers.empty());
+        CHECK(v.inputs.empty());
+    }
+    struct PostProcessExpected {
+        const char* fragment;
+        std::vector<const char*> uniforms;
+        std::vector<Sampler> samplers;
+    };
+    static const std::vector<PostProcessExpected> list = {
+        {"postfx_upscale.frag",
+         {"uSourceSize", "uHistoryValid", "uHistoryBlend", "uHistoryTransform", "uDepthValid"},
+         {{"uSource", 0, 0}, {"uHistory", 0, 1}, {"uPrevDepth", 0, 2}, {"uCurDepth", 0, 3}}},
+        {"postfx_rcas.frag", {"uTargetSize", "uSharpness"}, {{"uSource", 0, 0}}},
+        {"postfx_copy.frag", {}, {{"uSource", 0, 0}}},
+        {"postfx_framegen.frag",
+         {"uDepthValid", "uAlpha", "uUseReproj", "uHistoryTransform", "uFrameSize"},
+         {{"uCur", 0, 0}, {"uPrev", 0, 1}, {"uPrevDepth", 0, 2}, {"uCurDepth", 0, 3}}},
+    };
+    for (const PostProcessExpected& e : list) {
+        const SpirvBlob* fs = find(e.fragment);
+        CHECK(fs != nullptr);
+        if (fs == nullptr) continue;
+        SpirvInfo f;
+        CHECK(falcon::vulkan::reflectSpirv(fs->words, fs->wordCount, f, error));
+        std::set<std::string> want(e.uniforms.begin(), e.uniforms.end()), have;
+        for (const SpirvInfo::Member& m : f.block) have.insert(m.name);
+        CHECK(want == have);
+        CHECK(f.blockSize <= 1024u);
+        CHECK(f.samplers.size() == e.samplers.size());
+        for (const Sampler& s : e.samplers) {
+            bool found = false;
+            for (const SpirvInfo::Sampler& g : f.samplers) {
+                if (s.name == g.name) {
+                    found = true;
+                    CHECK(g.kind == s.kind && g.binding == s.binding);
+                }
+            }
+            CHECK(found);
+        }
+    }
+}
+
 void testWorldBlockLayout() {
     SpirvInfo v;
     std::string error;
@@ -153,14 +203,17 @@ void testTwinsAreFound() {
     CHECK(falcon::vulkan::findTwin(true, "#version 330 core\nvoid main() {}\n", spec, why) == nullptr && !why.empty());  // no tag
     CHECK(falcon::vulkan::findTwin(false, "// vk: gui.vert\n", spec, why) == nullptr);                                  // a vertex twin asked for as a fragment shader
     CHECK(falcon::vulkan::findTwin(true, "// vk: nonsense.vert\n", spec, why) == nullptr);
+    CHECK(falcon::vulkan::findTwin(true, "// vk: postfx_fullscreen.vert\n#version 330 core\n", spec, why) == find("postfx_fullscreen.vert"));
+    CHECK(falcon::vulkan::findTwin(false, "// vk: postfx_upscale.frag\n#version 330 core\n", spec, why) == find("postfx_upscale.frag"));
 }
 
 }  // namespace
 
 int main() {
     std::printf("vulkan shader tests\n");
-    CHECK(falcon::vulkan::kSpirvBlobCount == 2 * programs().size());
+    CHECK(falcon::vulkan::kSpirvBlobCount == 2 * programs().size() + 5);  // + the 4 postfx fragment twins and their shared vertex twin
     for (const Expected& e : programs()) testProgram(e);
+    testPostProcessPrograms();
     testWorldBlockLayout();
     testTwinsAreFound();
     if (g_failures != 0) {
