@@ -1,0 +1,253 @@
+#pragma once
+
+#include "falcon/gfx/gl.hpp"
+#include "falcon/gfx/post_process_config.hpp"
+#include "falcon/gfx/shader.hpp"
+
+#include <string>
+
+namespace falcon {
+
+// Falcon's own render-scaling, temporal-upscale and frame-generation pipeline, drawn through the
+// OpenGL call table (falcon/gfx/gl.hpp). It only turns on where the renderer can compile shaders
+// while the game runs and draw into off-screen targets (the OpenGL renderers); elsewhere
+// beginFrame() returns false and the caller draws the world and HUD directly, as before.
+//
+// This is NOT NVIDIA DLSS. "DLSS 5 (Experimental)" is Falcon's own approximation built from
+// ordinary GLSL passes: an upscale with temporal accumulation against a camera-delta reprojected
+// history (and optional sub-pixel jitter compensation), followed by RCAS-style sharpening, plus
+// generated in-between frames interpolated from the previous and current full-resolution world
+// frames. It does not read or write NVIDIA's SDK, drivers or motion vectors. Expect ghosting on
+// fast motion and disocclusions; generated frames are visual approximations only and never carry
+// the HUD or menus.
+//
+// Typical integration (world then HUD, one real frame; optional extra generated frame):
+//
+//   const PostProcessSettings pp = resolvePostProcessSettings(...);
+//   // output size = window framebuffer size (or the --record target size)
+//   if (pipeline.beginFrame(fbW, fbH, pp)) {
+//       pipeline.bindSceneTarget();                        // scene FBO at internal size (RGBA8 + depth24stencil8)
+//       gl::ClearColor(...); gl::Clear(COLOR | DEPTH);
+//       session->renderWorld(pipeline.internalWidth(), pipeline.internalHeight());
+//       // shader packs that already produce a full picture instead call
+//       //   pipeline.upscaleSourceToOutput(sourceTexture, sourceW, sourceH, targetFbo)
+//       pipeline.resolveWorldToOutput(0);                  // upscale + sharpen world -> window, captured for frame gen
+//       if (pipeline.frameGenerationActive() && pipeline.renderGeneratedFrame(0, 0.5f)) {
+//           drawHud();                                     // HUD/menus drawn over the generated world frame too
+//           window.swapBuffers();                          // the generated in-between frame
+//           pipeline.presentCapturedFrame(0);              // put the real world frame back
+//       }
+//       drawHud();                                         // real world frame + HUD at native fbW x fbH
+//       window.swapBuffers();
+//   } else {
+//       // unchanged path: render world + HUD at full resolution
+//   }
+//
+// The pipeline never throws to the caller: a failed backend check, shader or framebuffer leaves
+// active() false and error() explaining why; active frames are always rendered at the scene's
+// internal size, so the world renderer must be told internalWidth() x internalHeight(),
+// while the HUD, menus, vignette and screenshots stay at the native output size.
+class PostProcessPipeline {
+public:
+    PostProcessPipeline();
+    ~PostProcessPipeline();
+
+    PostProcessPipeline(const PostProcessPipeline&) = delete;
+    PostProcessPipeline& operator=(const PostProcessPipeline&) = delete;
+
+    // ---- configuration and lifetime ------------------------------------------------
+
+    // Settings used by the size-only beginFrame overload.
+    void setSettings(const PostProcessSettings& settings) { settings_ = settings; }
+
+    // Starts a frame. Returns true when post-processing runs this frame: the scene target and the
+    // full-size intermediates are ready. Returns false (and active() is false) when the settings ask
+    // for nothing (render straight to the output as before) or when the pipeline cannot run here;
+    // error() then says why. Sizes are clamped to at least 1.
+    bool beginFrame(int outputWidth, int outputHeight, int internalWidth, int internalHeight, const PostProcessSettings& settings);
+    // The common overload: the internal size follows the upscaling preset in `settings`.
+    bool beginFrame(int outputWidth, int outputHeight, const PostProcessSettings& settings);
+    // Explicit sizes with the settings last given to setSettings() (if they are all off, a smaller
+    // internal size still turns upscaling on at the default sharpness).
+    bool beginFrame(int outputWidth, int outputHeight, int internalWidth, int internalHeight);
+
+    [[nodiscard]] bool active() const { return active_; }
+    // Whether this renderer can run the pipeline at all (off-screen targets + runtime GLSL).
+    [[nodiscard]] bool available() const;
+    // Why the last beginFrame returned false (empty when settings simply asked for nothing).
+    [[nodiscard]] const std::string& error() const { return error_; }
+    [[nodiscard]] const PostProcessSettings& settings() const { return settings_; }
+    [[nodiscard]] int outputWidth() const { return outW_; }
+    [[nodiscard]] int outputHeight() const { return outH_; }
+    [[nodiscard]] int internalWidth() const { return internalW_; }
+    [[nodiscard]] int internalHeight() const { return internalH_; }
+
+    // ---- scene target (internal resolution) ----------------------------------------
+
+    // The off-screen scene framebuffer (RGBA8 colour + depth24stencil8) the world is drawn into.
+    [[nodiscard]] gl::GLuint sceneFramebuffer() const { return scene_.fbo; }
+    [[nodiscard]] gl::GLuint sceneColorTexture() const { return scene_.color; }
+    [[nodiscard]] gl::GLuint sceneDepthTexture() const { return scene_.depth; }
+
+    // Makes the internal scene target current and sets the viewport to internalWidth() x
+    // internalHeight(). It does not clear; the caller clears colour and depth as usual.
+    void bindSceneTarget();
+
+    // ---- world -> output -----------------------------------------------------------
+
+    // Upscales the internal scene colour into `targetFbo` (0 = the window's back buffer) at the
+    // output size: Catmull-Rom-style 3x3 upscale (with temporal accumulation when enabled) then
+    // RCAS-style contrast-adaptive sharpening. With frame generation on, the full-resolution world
+    // frame is also stored in the frame history for renderGeneratedFrame()/presentCapturedFrame().
+    void resolveWorldToOutput(gl::GLuint targetFbo = 0);
+
+    // For shader packs and other callers with an existing picture: upscales `sourceTexture`
+    // (sourceWidth x sourceHeight) into `targetFbo` with the same filter and sharpening, and
+    // captures the result for frame generation. The caller keeps ownership of the texture.
+    void upscaleSourceToOutput(gl::GLuint sourceTexture, int sourceWidth, int sourceHeight, gl::GLuint targetFbo = 0);
+
+    // Copies a full-resolution world frame texture into the current frame history (for callers that
+    // rendered at output resolution themselves). The texture must not be attached to the
+    // framebuffer currently bound for drawing; the pipeline binds its own target.
+    void captureFrame(gl::GLuint outputTexture);
+
+    // Draws the last captured full-resolution world frame into `targetFbo` (0 = window), e.g. to put
+    // the real frame back after a generated frame was swapped onto the window, before the HUD.
+    void presentCapturedFrame(gl::GLuint targetFbo = 0);
+
+    // ---- frame generation ----------------------------------------------------------
+
+    [[nodiscard]] bool frameGenerationActive() const { return active_ && settings_.frameGeneration; }
+    // Whether a previous full-resolution frame exists to interpolate against.
+    [[nodiscard]] bool generatedFrameReady() const { return active_ && settings_.frameGeneration && currentCaptured_ && prevFrameValid_; }
+
+    // Draws an in-between frame generated from the previous and the current captured frame into
+    // `targetFbo` (0 = window). `alpha` is clamped to [0, 1]: 0 = previous frame, 1 = current
+    // frame; 0.5 is the natural midpoint. When camera matrices were given the previous frame is
+    // reprojected with the camera delta; otherwise a small optical-flow-like estimate of local
+    // motion is used. Returns false when there is not yet enough history (first frame after start
+    // or resize), and draws nothing then.
+    bool renderGeneratedFrame(gl::GLuint targetFbo = 0, float alpha = 0.5f);
+
+    // Advances the frame history so the captured frame becomes the previous one. beginFrame() does
+    // this automatically at the start of the next frame; calling it explicitly marks the swap done
+    // so the next beginFrame() does not advance twice.
+    void swapHistory();
+
+    // Optional camera data for reprojection. `previousViewProj` and `currentViewProj` are
+    // column-major 4x4 view-projection matrices of the previous and the current world frame; the
+    // transform between them is used to look the previous colour frame up where the current one
+    // came from (rotation-delta approximation, see composeHistoryTransform()).
+    void setCameraMatrices(const float* previousViewProj16, const float* currentViewProj16);
+    void clearCameraMatrices() { hasCamera_ = false; }
+
+    // Optional sub-pixel jitter (in output pixels) the caller applied to the projection of the
+    // current frame. History sampling subtracts the jitter difference, which is what makes the
+    // experimental DLSS 5 path jitter-aware (the accumulation shader re-aligns the history).
+    void setJitter(float jitterX, float jitterY);
+
+    // Optional depth history for frame generation: depth textures of the previous and the current
+    // frame (sampleable, .r depth). When set, the generated frame backs off from the previous
+    // colour where the depths disagree (disocclusion). When unset, colour and reprojection guide
+    // the blend alone. The pipeline does not own or free these textures.
+    void setDepthTextures(gl::GLuint previousDepthTexture, gl::GLuint currentDepthTexture);
+
+    // Explicit history transform override (column-major 4x4 holding a 3x3 UV homography in the top
+    // three columns, as produced by composeHistoryTransform()); replaces setCameraMatrices().
+    void setHistoryTransform(const float* matrix4x4ColumnMajor);
+    void clearHistoryTransform() { hasHistoryTransform_ = false; }
+
+    // Drops the temporal/frame-generation history without freeing GL objects (e.g. when the world
+    // is left for the menus or the pipeline is bypassed for a while), so the next generated frame
+    // never blends a picture from before the gap.
+    void discardHistory();
+
+    // Frees every GL object and shader. Call on context loss or switches; safe to call any time.
+    // The next beginFrame() builds everything again.
+    void reset();
+
+    // GL state left after resolveWorldToOutput / upscaleSourceToOutput / captureFrame /
+    // presentCapturedFrame / renderGeneratedFrame: the target framebuffer is bound, viewport is
+    // (0, 0, outputWidth(), outputHeight()), program 0, VAO 0, GL_TEXTURE0 active with units 0..3
+    // unbound, DEPTH_TEST / CULL_FACE / BLEND / SCISSOR_TEST disabled, depth mask unchanged.
+    // bindSceneTarget() binds the scene FBO with DEPTH_TEST on, blending off, depth mask on and the
+    // viewport at the internal size.
+
+private:
+    struct Target {
+        gl::GLuint fbo = 0;
+        gl::GLuint color = 0;
+        gl::GLuint depth = 0;
+        int width = 0;
+        int height = 0;
+        bool hasDepth = false;
+    };
+
+    bool ensureShaders();
+    bool ensureTarget(Target& target, int width, int height, bool withDepth);
+    void destroyTarget(Target& target);
+    void fail(const char* why);
+    void drawFullscreen();
+    bool runWorldPass(gl::GLuint sourceTexture, int sourceWidth, int sourceHeight, gl::GLuint targetFbo, int targetWidth, int targetHeight,
+                      bool temporal, bool sharpen, bool capture);
+    void bindProgram(const ShaderProgram& program) const;
+
+    // GL objects
+    gl::GLuint vao_ = 0;
+    ShaderProgram upscaleProg_;
+    ShaderProgram rcasProg_;
+    ShaderProgram copyProg_;
+    ShaderProgram frameGenProg_;
+    bool shadersReady_ = false;
+    bool shaderFailed_ = false;
+
+    Target scene_;           // internal resolution, RGBA8 + depth24stencil8
+    Target resolved_;        // full resolution, non-temporal upscale target
+    Target accum_[2];        // full resolution ping-pong for temporal accumulation
+    Target frames_[2];       // full resolution ping-pong of world frames for frame generation
+
+    // configuration / per-frame state
+    PostProcessSettings settings_;
+    bool active_ = false;
+    std::string error_;
+    int outW_ = 0, outH_ = 0, internalW_ = 0, internalH_ = 0;
+    int prevOutW_ = 0, prevOutH_ = 0, prevInternalW_ = 0, prevInternalH_ = 0;
+    bool sized_ = false;
+
+    // temporal accumulation (DLSS 5)
+    int accumWrite_ = 0;
+    bool accumValid_ = false;
+
+    // frame generation history
+    int frameWrite_ = 0;
+    int frameCount_ = 0;          // consecutive frames captured at this size, capped at 2
+    bool prevFrameValid_ = false; // frames_[frameWrite_ ^ 1] holds the previous frame this cycle
+    bool currentCaptured_ = false;
+    bool lastFrameCaptured_ = false;
+    bool swappedThisFrame_ = false;
+    bool prevWantsFrameGen_ = false;
+    bool prevWantsTemporal_ = false;
+
+    // reprojection / jitter
+    bool hasCamera_ = false;
+    bool hasHistoryTransform_ = false;
+    float historyTransform_[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    bool jitterSet_ = false;
+    float jitterX_ = 0.0f, jitterY_ = 0.0f;
+    float prevJitterX_ = 0.0f, prevJitterY_ = 0.0f;
+
+    // optional depth history for frame generation
+    gl::GLuint prevDepthTex_ = 0;
+    gl::GLuint curDepthTex_ = 0;
+};
+
+// Builds the column-major 4x4 history transform for composeHistoryTransform() / the shaders from
+// the previous and current column-major view-projection matrices. It is the UV-space homography a
+// pixel of the current frame maps through into the previous frame under the camera delta
+// (prevViewProj * inverse(curViewProj), projected in 2D at an assumed mid depth). This is a
+// rotation/camera-delta approximation: translation parallax and depth changes are not modelled, so
+// moving near geometry can ghost. Returns false (leaving the output untouched) if the current
+// matrix is not invertible.
+[[nodiscard]] bool composeHistoryTransform(const float* previousViewProj16, const float* currentViewProj16, float* outMatrix4x4ColumnMajor);
+
+}  // namespace falcon

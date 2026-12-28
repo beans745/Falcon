@@ -313,3 +313,5 @@ void test_camera_and_frustum();
 void test_priority_pool_and_level_info();
 void test_pause_layout();
 void test_light();
+void test_post_process_pipeline_helpers();
+void test_post_process_options();
