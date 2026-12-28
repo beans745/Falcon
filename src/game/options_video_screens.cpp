@@ -295,6 +295,45 @@ void buildPages(VideoSettingsModel& m, ScreenServices& services, const std::func
         b.cycle(0, 1, tr("options.graphicsApi"), tip + "\n\n" + tr("options.graphicsApi.restart"), Impact::None, std::move(labels), &GameOptions::graphicsApi, false);
     }
 
+    // ---- Video: upscaling, frame generation and the experimental DLSS 5 mode (gfx/post_process.hpp) ----
+    {
+        // The internal resolution the world is rendered at; the HUD and menus always stay native.
+        Option& upscaling = b.cycle(0, 2, "Upscaling",
+                                    "Renders the world below the window's resolution and upscales it to the window with a Catmull-Rom filter and RCAS-style sharpening. HUD and menus "
+                                    "stay at native resolution.\nQuality: 77%, Balanced: 67%, Performance: 58%, Ultra Performance: 50%, Off: 100%. Needs the OpenGL renderer.",
+                                    Impact::Medium, {"Off", "Quality", "Balanced", "Performance", "Ultra Performance"}, &GameOptions::upscalingMode, false);
+        upscaling.set = [](GameOptions& g, int v) {
+            g.upscalingMode = static_cast<UpscalingMode>(std::clamp(v, 0, kUpscalingModeCount - 1));
+            if (g.upscalingMode == UpscalingMode::Off) g.dlss5Experimental = false;  // DLSS 5 needs upscaling
+        };
+        Option& sharpness = b.range(0, 2, "Upscaling Sharpness",
+                                    "Contrast-adaptive sharpening applied after upscaling: 0% soft, 50% balanced, 100% crispest. The enhancement is clamped to the neighbourhood so edges do "
+                                    "not ring.",
+                                    Impact::Low, 0, 100, [](const GameOptions& g) { return std::clamp(g.upscalingSharpness, 0, 100); },
+                                    [](GameOptions& g, int v) { g.upscalingSharpness = std::clamp(v, 0, 100); }, [](int v) { return std::to_string(v) + "%"; }, false);
+        sharpness.enabled = [](const GameOptions& g) { return g.upscalingMode != UpscalingMode::Off || g.dlss5Experimental; };
+        Option& frameGen = b.toggle(0, 2, "Frame Generation",
+                                    "Generates one in-between world frame from the last two frames (camera-reprojected or optical-flow-like blending) and shows it before the real frame. The "
+                                    "HUD and menus stay on the real frame. Costs GPU time; expect artifacts on fast motion.",
+                                    Impact::Medium, &GameOptions::frameGeneration, false);
+        frameGen.set = [](GameOptions& g, int v) {
+            g.frameGeneration = v != 0;
+            if (!g.frameGeneration) g.dlss5Experimental = false;  // DLSS 5 includes frame generation
+        };
+        Option& dlss = b.toggle(0, 2, "DLSS 5 (Experimental)",
+                                "Falcon's own experimental approximation of DLSS 5, built from Falcon's OpenGL passes (not the NVIDIA DLSS SDK): temporal accumulation of the upscaled picture "
+                                "with camera-delta reprojection (and optional sub-pixel jitter compensation), plus generated in-between frames. Turns on Upscaling (with the preset above; Quality "
+                                "if Off) and Frame Generation. Expect ghosting and other artifacts; OpenGL only.",
+                                Impact::High, &GameOptions::dlss5Experimental, false);
+        dlss.set = [](GameOptions& g, int v) {
+            g.dlss5Experimental = v != 0;
+            if (g.dlss5Experimental) {
+                if (g.upscalingMode == UpscalingMode::Off) g.upscalingMode = UpscalingMode::Quality;
+                g.frameGeneration = true;
+            }
+        };
+    }
+
     // ---- Graphics: the preset, then what it sets ----
     {
         const auto presetName = [tr](const char* key, const char* fallback) {
