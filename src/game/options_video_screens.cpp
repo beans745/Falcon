@@ -313,17 +313,31 @@ void buildPages(VideoSettingsModel& m, ScreenServices& services, const std::func
                                     [](GameOptions& g, int v) { g.upscalingSharpness = std::clamp(v, 0, 100); }, [](int v) { return std::to_string(v) + "%"; }, false);
         sharpness.enabled = [](const GameOptions& g) { return g.upscalingMode != UpscalingMode::Off || g.dlss5Experimental; };
         Option& frameGen = b.toggle(0, 2, "Frame Generation",
-                                    "Generates one in-between world frame from the last two frames (camera-reprojected or optical-flow-like blending) and shows it before the real frame. The "
-                                    "HUD and menus stay on the real frame. Costs GPU time; expect artifacts on fast motion.",
+                                    "Generates additional world frames between the last two rendered frames (camera-reprojected or optical-flow-like blending) and shows them before the real "
+                                    "frame; Frame Generation Multiplier sets how many (2.0x = 1 generated frame per rendered frame, 12x = 11). The HUD and menus stay on every frame. Costs GPU "
+                                    "time; expect artifacts on fast motion.",
                                     Impact::Medium, &GameOptions::frameGeneration, false);
         frameGen.set = [](GameOptions& g, int v) {
             g.frameGeneration = v != 0;
             if (!g.frameGeneration) g.dlss5Experimental = false;  // DLSS 5 includes frame generation
         };
+        Option& frameGenMultiplier = b.range(0, 2, "Frame Generation Multiplier",
+                                             "How many frames are shown for each rendered frame, from 1.5x to 12.0x in steps of 0.5x. 1.5x shows one generated frame every other frame; "
+                                             "2.0x shows 1 generated frame per rendered frame; 12.0x shows 11. Higher multipliers cost GPU time and repeat the same two source frames.",
+                                             Impact::Medium, 3, 24,
+                                             [](const GameOptions& g) { return static_cast<int>(std::lround(clampFrameGenerationMultiplier(g.frameGenerationMultiplier) * 2.0f)); },
+                                             [](GameOptions& g, int v) { g.frameGenerationMultiplier = static_cast<float>(std::clamp(v, 3, 24)) / 2.0f; },
+                                             [](int v) {
+                                                 char label[16] = {};
+                                                 std::snprintf(label, sizeof(label), "%.1fx", static_cast<float>(std::clamp(v, 3, 24)) / 2.0f);
+                                                 return std::string(label);
+                                             },
+                                             false);
+        frameGenMultiplier.enabled = [](const GameOptions& g) { return g.frameGeneration || g.dlss5Experimental; };
         Option& dlss = b.toggle(0, 2, "DLSS 5 (Experimental)",
                                 "Falcon's own experimental approximation of DLSS 5, built from Falcon's OpenGL passes (not the NVIDIA DLSS SDK): temporal accumulation of the upscaled picture "
-                                "with camera-delta reprojection (and optional sub-pixel jitter compensation), plus generated in-between frames. Turns on Upscaling (with the preset above; Quality "
-                                "if Off) and Frame Generation. Expect ghosting and other artifacts; OpenGL only.",
+                                "with camera-delta reprojection, sub-pixel jitter compensation and depth-aware history rejection, plus generated in-between frames. Turns on Upscaling (with the "
+                                "preset above; Quality if Off) and Frame Generation. Expect some ghosting on fast motion; OpenGL only.",
                                 Impact::High, &GameOptions::dlss5Experimental, false);
         dlss.set = [](GameOptions& g, int v) {
             g.dlss5Experimental = v != 0;

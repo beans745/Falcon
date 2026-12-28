@@ -100,6 +100,7 @@ void GameOptions::save(OptionsFile& f) const {
     f.set("upscalingMode", static_cast<int>(upscalingMode));
     f.set("upscalingSharpness", upscalingSharpness);
     f.set("frameGeneration", frameGeneration);
+    f.set("frameGenerationMultiplier", frameGenerationMultiplier);
     f.set("dlss5Experimental", dlss5Experimental);
     f.set("graphicsPreset", static_cast<int>(graphicsPreset));
     f.set("biomeBlendRadius", biomeBlendRadius);
@@ -245,6 +246,7 @@ void GameOptions::load(const OptionsFile& f) {
     upscalingMode = readEnum(f, "upscalingMode", upscalingMode, kUpscalingModeCount);
     upscalingSharpness = std::clamp(f.getInt("upscalingSharpness", upscalingSharpness), 0, 100);
     frameGeneration = f.getBool("frameGeneration", frameGeneration);
+    frameGenerationMultiplier = clampFrameGenerationMultiplier(static_cast<float>(f.getDouble("frameGenerationMultiplier", frameGenerationMultiplier)));
     dlss5Experimental = f.getBool("dlss5Experimental", dlss5Experimental);
     graphicsPreset = readEnum(f, "graphicsPreset", graphicsPreset, 4);
     biomeBlendRadius = std::clamp(f.getInt("biomeBlendRadius", biomeBlendRadius), 0, 7);
