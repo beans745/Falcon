@@ -55,6 +55,57 @@ inline constexpr int kMaxGeneratedFramesPerFrame = 11;
 // 2/3, etc. A non-positive count gives 0.5 (the natural midpoint).
 [[nodiscard]] float generatedFrameAlpha(int index, int count);
 
+// ---- presentation pacing for generated frames ----------------------------------------------
+// With vsync off a swap returns at once, so a batch of generated in-betweens plus the real frame
+// would land within a fraction of one refresh and the display would sample a random one of them
+// per vblank. The generated frames are instead spaced one display interval apart:
+//
+//   frameGenerationPresentIntervalSeconds(refreshRateHz):
+//     the display interval (1 / rate) for a refresh rate in Hz. Rates outside 24..1000 Hz are
+//     clamped to that range; 0 or less (unknown) is treated as 60 Hz.
+//
+//   frameGenerationPresentWaitSeconds(elapsedSeconds, intervalSeconds):
+//     how long to wait before the next swap so consecutive swaps are `intervalSeconds` apart:
+//     the interval minus the time already elapsed since the previous swap, clamped to
+//     [0, intervalSeconds]. An elapsed time of zero, negative or NaN gives the full interval;
+//     an elapsed time at or past the interval (or a non-positive/non-finite interval) gives 0.
+[[nodiscard]] double frameGenerationPresentIntervalSeconds(int refreshRateHz);
+[[nodiscard]] double frameGenerationPresentWaitSeconds(double elapsedSeconds, double intervalSeconds);
+
+// ---- depth-aware camera reprojection --------------------------------------------------------
+// composeHistoryTransform() above folds the camera delta into a 2D UV homography by assuming the
+// current clip w is 1 and dropping the z contribution. That is exact for a pure rotation (where w
+// cancels), but a view-space translation - walking view bob (bobTransform) shifts the view by a
+// fraction of a block - makes the reprojection depth-dependent, and the homography exaggerates
+// that parallax by the ratio of the real clip w (the view depth) to 1, misplacing the previous
+// frame by tens of pixels while walking.
+//
+// The depth-aware path keeps the full clip-space chain:
+//
+//   composeReprojectionMatrix(previousViewProj16, currentViewProj16, outMatrix16):
+//     out = previousViewProj * inverse(currentViewProj), column-major 4x4. Returns false (leaving
+//     the output untouched) if the current matrix is not invertible.
+//
+//   reprojectSampleWithDepth(prevFromCur16, u, v, windowDepth, curJitterNdcX, curJitterNdcY,
+//                            prevJitterNdcX, prevJitterNdcY, clipA, clipB, out):
+//     Reprojects one current-frame sample. `u,v` is the current screen UV, `windowDepth` the
+//     current depth-buffer value in [0, 1], the jitters are cameraProjection()'s clip-space NDC
+//     offsets for the current and previous frames, and clipA/clipB are the perspective matrix's
+//     m[10]/m[14] (they linearise window depth as B / ((2*d - 1) + A) for the disocclusion test).
+//     On success `out` holds the previous-frame UV the point should appear at (including the
+//     previous frame's jitter), the previous window depth it should have there, and the current
+//     point's linear view depth. Returns false if the point is at or behind the previous camera.
+struct ReprojectedSample {
+    float u = 0.0f;
+    float v = 0.0f;
+    float expectedDepth = 0.0f;  // previous-frame window depth in [0, 1]
+    float viewDepth = 0.0f;      // current point's linear view depth (positive, world units)
+};
+
+[[nodiscard]] bool composeReprojectionMatrix(const float* previousViewProj16, const float* currentViewProj16, float* outMatrix16);
+[[nodiscard]] bool reprojectSampleWithDepth(const float* prevFromCur16, float u, float v, float windowDepth, float curJitterNdcX, float curJitterNdcY,
+                                            float prevJitterNdcX, float prevJitterNdcY, float clipA, float clipB, ReprojectedSample& out);
+
 // ---- sub-pixel jitter (DLSS 5 experimental path) --------------------------------------------
 // Halton sequence value for a 1-based index in [0, 1) (index <= 0 gives 0).
 [[nodiscard]] float haltonSequence(int index, int base);

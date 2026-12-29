@@ -940,9 +940,15 @@ IrisFrame GameSession::irisFrame(int framebufferWidth, int framebufferHeight, fl
     const Camera cam = camera();
     IrisFrame frame;
     frame.view = falcon::cameraView(cam);
-    frame.projection = falcon::perspective(cam.fov, static_cast<float>(framebufferWidth) / static_cast<float>(std::max(1, framebufferHeight)), 0.05f, renderer_.farPlane());
+    // The same unjittered projection plane range the world is drawn with (renderWorld and
+    // WorldRenderer::render share these formulas), so camera-delta reprojection uses the exact
+    // view-projection and depth linearisation of the rendered depth buffer - including high above
+    // the world, where the near plane moves with the far plane.
+    const float farPlane = renderer_.sharedFarPlane(renderer_.drawRadius(renderDistance()), cam.y);
+    const float nearPlane = cam.y > 256.0 ? std::clamp(farPlane / 4096.0f, 0.05f, 0.25f) : 0.05f;
+    frame.projection = falcon::perspective(cam.fov, static_cast<float>(framebufferWidth) / static_cast<float>(std::max(1, framebufferHeight)), nearPlane, farPlane);
     frame.camera = {static_cast<float>(cam.x), static_cast<float>(cam.y), static_cast<float>(cam.z)};
-    frame.nearPlane = 0.05f;
+    frame.nearPlane = nearPlane;
     // (Iris's `far` is the render distance in blocks: packs put their fog by it. With the LODs in the pack's picture it is theirs, or the fog would hide them.)
     frame.farPlane = std::max(static_cast<float>(renderDistance() * 16), renderer_.packLodBlocks());
     frame.time = seconds;
@@ -1070,6 +1076,9 @@ void GameSession::applyLook(bool active) {
     double dy = 0.0;
     window_.takeCursorDelta(dx, dy);
     if (pinnedPose_) return;
+    // (a scripted villager capture aims itself at the villager; a cursor event the window catches on the way in must not move it)
+    static const bool testVillager = std::getenv("FALCON_TEST_VILLAGER") != nullptr;
+    if (testVillager) return;
     // The game's sensitivity curve (MouseHandler.handleAccumulatedMovement): f = s * 0.6 + 0.2, the turn is f^3 * 8 times the
     // mouse movement, and Player::turn applies the 0.15 degrees: 0.5 ("Sensitivity: 100%") is 0.15 degrees per pixel.
     const double f = services_.options.mouseSensitivity * 0.6000000238418579 + 0.20000000298023224;
@@ -1364,7 +1373,6 @@ void GameSession::update(double dt, bool active, int framebufferWidth, int frame
     pumpRemote();  // what a server sent since the last frame
     pumpSkins();
     openTestContainer();
-    openTestVillager();
     openTestAnimals();
     testDispenser();
     testWorkStations();
@@ -1490,6 +1498,8 @@ void GameSession::update(double dt, bool active, int framebufferWidth, int frame
         }
         return;
     }
+    // (once the world is ready: on the very frame it becomes ready too, so a capture that fires with ready() sees the villager)
+    openTestVillager();
 
     if (lodBench_.running) {
         const Camera where = camera();

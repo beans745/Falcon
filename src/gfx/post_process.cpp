@@ -52,10 +52,12 @@ const char* const kFullscreenVertex =
 // 3x3 Catmull-Rom-style bicubic upscale. Each tap is one source texel around the nearest texel;
 // the cubic kernel weights are evaluated at the sub-texel position and renormalised. With history
 // valid (DLSS 5 experimental), the previous upscaled frame is looked up through the camera-delta
-// UV transform, clamped to the 3x3 current-neighbourhood min/max against ghosting (the same nine
+// reprojection, clamped to the 3x3 current-neighbourhood min/max against ghosting (the same nine
 // taps the filter already reads), and blended in. With depth valid (the native scene path keeps a
-// depth history), the blend is reduced where the current and reprojected previous depths disagree
-// (disocclusion: newly revealed or much nearer geometry must not pull in stale history).
+// depth history), the previous frame is reprojected per pixel with the full clip-space camera
+// delta (previousViewProj * inverse(currentViewProj), sub-pixel jitter removed and re-applied) and
+// the blend is reduced where the sampled previous depth disagrees with the depth the point is
+// expected to have there (disocclusion). Without depth the 2D history homography is the fallback.
 const char* const kUpscaleFragment =
     "// vk: postfx_upscale.frag\n"
     "#version 330 core\n"
@@ -69,6 +71,10 @@ const char* const kUpscaleFragment =
     "uniform sampler2D uPrevDepth;\n"
     "uniform sampler2D uCurDepth;\n"
     "uniform float uDepthValid;\n"
+    "uniform mat4 uReprojection;\n"
+    "uniform vec4 uJitter;\n"
+    "uniform vec4 uDepthLinear;\n"  // current clipA/B, previous clipA/B (m[10], m[14] of each projection)
+    "uniform float uReprojectionValid;\n"
     "out vec4 fragColor;\n"
     "float crKernel(float x) {\n"
     "    x = abs(x);\n"
@@ -80,6 +86,38 @@ const char* const kUpscaleFragment =
     "    vec3 w = vec3(crKernel(-1.0 - f), crKernel(-f), crKernel(1.0 - f));\n"
     "    float s = w.x + w.y + w.z;\n"
     "    return s > 0.0001 ? w / s : vec3(0.0, 1.0, 0.0);\n"
+    "}\n"
+    "float linearDepth(float d, float a, float b) {\n"
+    "    return b / ((d * 2.0 - 1.0) + a);\n"
+    "}\n"
+    "bool reprojectHistory(vec2 uv, out vec2 huv, out float confidence) {\n"
+    "    confidence = 0.0;\n"
+    "    if (uReprojectionValid > 0.5 && uDepthValid > 0.5) {\n"
+    "        float dCur = texture(uCurDepth, uv).r;\n"
+    "        vec2 ndc = uv * 2.0 - 1.0 - uJitter.xy;\n"
+    "        vec4 hp = uReprojection * vec4(ndc, dCur * 2.0 - 1.0, 1.0);\n"
+    "        if (hp.w <= 0.0001) return false;\n"
+    "        huv = (hp.xy / hp.w + 1.0) * 0.5 + uJitter.zw * 0.5;\n"
+    "        if (huv.x < 0.0 || huv.x > 1.0 || huv.y < 0.0 || huv.y > 1.0) return false;\n"
+    "        float dPrev = texture(uPrevDepth, huv).r;\n"
+    "        float expected = linearDepth(dCur, uDepthLinear.x, uDepthLinear.y) * hp.w;\n"
+    "        float actual = linearDepth(dPrev, uDepthLinear.z, uDepthLinear.w);\n"
+    "        float rel = abs(actual - expected) / max(max(actual, expected), 0.001);\n"
+    "        confidence = 1.0 - smoothstep(0.08, 0.25, rel);\n"
+    "        return true;\n"
+    "    }\n"
+    "    vec4 hp = uHistoryTransform * vec4(uv, 1.0, 0.0);\n"
+    "    if (abs(hp.z) <= 0.00001) return false;\n"
+    "    huv = hp.xy / hp.z;\n"
+    "    if (huv.x < 0.0 || huv.x > 1.0 || huv.y < 0.0 || huv.y > 1.0) return false;\n"
+    "    confidence = 1.0;\n"
+    "    if (uDepthValid > 0.5) {\n"
+    "        float linCur = linearDepth(texture(uCurDepth, uv).r, uDepthLinear.x, uDepthLinear.y);\n"
+    "        float linPrev = linearDepth(texture(uPrevDepth, huv).r, uDepthLinear.z, uDepthLinear.w);\n"
+    "        float rel = abs(linPrev - linCur) / max(max(linPrev, linCur), 0.001);\n"
+    "        confidence *= 1.0 - smoothstep(0.08, 0.25, rel);\n"
+    "    }\n"
+    "    return true;\n"
     "}\n"
     "void main() {\n"
     "    vec2 srcSize = max(uSourceSize, vec2(1.0));\n"
@@ -103,21 +141,13 @@ const char* const kUpscaleFragment =
     "        }\n"
     "    }\n"
     "    if (uHistoryValid > 0.5) {\n"
-    "        vec4 hp = uHistoryTransform * vec4(vUv, 1.0, 0.0);\n"
-    "        if (abs(hp.z) > 0.00001) {\n"
-    "            vec2 huv = hp.xy / hp.z;\n"
-    "            if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {\n"
-    "                vec3 hist = texture(uHistory, huv).rgb;\n"
-    "                hist = clamp(hist, nbrMin, nbrMax);\n"
-    "                float blend = clamp(uHistoryBlend, 0.0, 0.9);\n"
-    "                if (uDepthValid > 0.5) {\n"
-    "                    float dCur = texture(uCurDepth, vUv).r;\n"
-    "                    float dPrev = texture(uPrevDepth, huv).r;\n"
-    "                    float rel = abs(dCur - dPrev) / max(max(dCur, 1e-4), max(dPrev, 1e-4));\n"
-    "                    blend *= 1.0 - smoothstep(0.05, 0.25, rel);\n"
-    "                }\n"
-    "                col = mix(col, hist, blend);\n"
-    "            }\n"
+    "        vec2 huv;\n"
+    "        float confidence;\n"
+    "        if (reprojectHistory(vUv, huv, confidence) && confidence > 0.0) {\n"
+    "            vec3 hist = texture(uHistory, huv).rgb;\n"
+    "            hist = clamp(hist, nbrMin, nbrMax);\n"
+    "            float blend = clamp(uHistoryBlend, 0.0, 0.9) * confidence;\n"
+    "            col = mix(col, hist, blend);\n"
     "        }\n"
     "    }\n"
     "    fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);\n"
@@ -169,11 +199,12 @@ const char* const kCopyFragment =
     "}\n";
 
 // Frame generation: blends the previous and the current full-resolution world frame. With camera
-// matrices (or an explicit history transform) the previous frame is looked up through the
-// camera-delta reprojection, falling back to the same pixel off-screen, with an optional depth
-// check that backs away from the previous frame at disocclusions. Without camera data a small
-// optical-flow-like estimate of local motion (luminance gradients between the two frames) shifts
-// the previous sample along the estimated motion.
+// matrices and depth the previous frame is reprojected per pixel through the full clip-space
+// camera delta (depth-aware: view-space bob translation and parallax land on the right pixel),
+// with the depth difference in linear view space deciding how much of the previous frame to
+// trust at disocclusions. Without depth a 2D history homography is the fallback; without camera
+// data a small optical-flow-like estimate of local motion (luminance gradients between the two
+// frames) shifts the previous sample along the estimated motion.
 const char* const kFrameGenFragment =
     "// vk: postfx_framegen.frag\n"
     "#version 330 core\n"
@@ -187,22 +218,50 @@ const char* const kFrameGenFragment =
     "uniform float uUseReproj;\n"
     "uniform mat4 uHistoryTransform;\n"
     "uniform vec2 uFrameSize;\n"
+    "uniform mat4 uReprojection;\n"
+    "uniform vec4 uJitter;\n"
+    "uniform vec4 uDepthLinear;\n"  // current clipA/B, previous clipA/B (m[10], m[14] of each projection)
+    "uniform float uReprojectionValid;\n"
     "out vec4 fragColor;\n"
     "float luma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }\n"
+    "float linearDepth(float d, float a, float b) {\n"
+    "    return b / ((d * 2.0 - 1.0) + a);\n"
+    "}\n"
     "void main() {\n"
     "    vec3 cur = texture(uCur, vUv).rgb;\n"
     "    vec2 framePx = 1.0 / max(uFrameSize, vec2(1.0));\n"
     "    vec3 prev;\n"
     "    if (uUseReproj > 0.5) {\n"
-    "        vec4 hp = uHistoryTransform * vec4(vUv, 1.0, 0.0);\n"
-    "        vec2 puv = abs(hp.z) > 0.00001 ? hp.xy / hp.z : vUv;\n"
-    "        bool inside = puv.x >= 0.0 && puv.x <= 1.0 && puv.y >= 0.0 && puv.y <= 1.0;\n"
-    "        if (!inside) puv = vUv;\n"
-    "        float confidence = inside ? 1.0 : 0.0;\n"
-    "        if (uDepthValid > 0.5 && inside) {\n"
+    "        vec2 puv = vUv;\n"
+    "        float confidence = 0.0;\n"
+    "        if (uReprojectionValid > 0.5 && uDepthValid > 0.5) {\n"
     "            float dCur = texture(uCurDepth, vUv).r;\n"
-    "            float dPrev = texture(uPrevDepth, puv).r;\n"
-    "            confidence *= 1.0 - clamp(abs(dCur - dPrev) * 12.0, 0.0, 1.0);\n"
+    "            vec2 ndc = vUv * 2.0 - 1.0 - uJitter.xy;\n"
+    "            vec4 hp = uReprojection * vec4(ndc, dCur * 2.0 - 1.0, 1.0);\n"
+    "            if (hp.w > 0.0001) {\n"
+    "                vec2 tuv = (hp.xy / hp.w + 1.0) * 0.5 + uJitter.zw * 0.5;\n"
+    "                if (tuv.x >= 0.0 && tuv.x <= 1.0 && tuv.y >= 0.0 && tuv.y <= 1.0) {\n"
+    "                    puv = tuv;\n"
+    "                    float expected = linearDepth(dCur, uDepthLinear.x, uDepthLinear.y) * hp.w;\n"
+    "                    float actual = linearDepth(texture(uPrevDepth, puv).r, uDepthLinear.z, uDepthLinear.w);\n"
+    "                    float rel = abs(actual - expected) / max(max(actual, expected), 0.001);\n"
+    "                    confidence = 1.0 - smoothstep(0.08, 0.25, rel);\n"
+    "                }\n"
+    "            }\n"
+    "        } else {\n"
+    "            vec4 hp = uHistoryTransform * vec4(vUv, 1.0, 0.0);\n"
+    "            vec2 tuv = abs(hp.z) > 0.00001 ? hp.xy / hp.z : vUv;\n"
+    "            bool inside = tuv.x >= 0.0 && tuv.x <= 1.0 && tuv.y >= 0.0 && tuv.y <= 1.0;\n"
+    "            if (inside) {\n"
+    "                puv = tuv;\n"
+    "                confidence = 1.0;\n"
+    "                if (uDepthValid > 0.5) {\n"
+    "                    float linCur = linearDepth(texture(uCurDepth, vUv).r, uDepthLinear.x, uDepthLinear.y);\n"
+    "                    float linPrev = linearDepth(texture(uPrevDepth, puv).r, uDepthLinear.z, uDepthLinear.w);\n"
+    "                    float rel = abs(linPrev - linCur) / max(max(linPrev, linCur), 0.001);\n"
+    "                    confidence *= 1.0 - smoothstep(0.08, 0.25, rel);\n"
+    "                }\n"
+    "            }\n"
     "        }\n"
     "        prev = mix(cur, texture(uPrev, puv).rgb, confidence);\n"
     "    } else {\n"
@@ -312,6 +371,17 @@ float generatedFrameAlpha(int index, int count) {
     return static_cast<float>(std::clamp(index, 0, count - 1) + 1) / static_cast<float>(count + 1);
 }
 
+double frameGenerationPresentIntervalSeconds(int refreshRateHz) {
+    const int rate = refreshRateHz <= 0 ? 60 : std::clamp(refreshRateHz, 24, 1000);
+    return 1.0 / static_cast<double>(rate);
+}
+
+double frameGenerationPresentWaitSeconds(double elapsedSeconds, double intervalSeconds) {
+    if (!std::isfinite(intervalSeconds) || intervalSeconds <= 0.0) return 0.0;
+    if (!(elapsedSeconds > 0.0)) elapsedSeconds = 0.0;  // (also catches NaN)
+    return std::max(0.0, intervalSeconds - std::min(elapsedSeconds, intervalSeconds));
+}
+
 float haltonSequence(int index, int base) {
     if (index <= 0 || base < 2) return 0.0f;
     double fraction = 1.0;
@@ -411,6 +481,54 @@ bool composeHistoryTransform(const float* previousViewProj16, const float* curre
     return true;
 }
 
+bool composeReprojectionMatrix(const float* previousViewProj16, const float* currentViewProj16, float* outMatrix16) {
+    if (previousViewProj16 == nullptr || currentViewProj16 == nullptr || outMatrix16 == nullptr) return false;
+    double inv[16];
+    if (!invert4x4(currentViewProj16, inv)) return false;
+    // M = previous * inverse(current), column-major; the same clip-space point of the current
+    // frame maps straight to where it was in the previous frame, at any depth.
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            double sum = 0.0;
+            for (int k = 0; k < 4; ++k) sum += static_cast<double>(previousViewProj16[k * 4 + r]) * inv[c * 4 + k];
+            outMatrix16[c * 4 + r] = static_cast<float>(sum);
+        }
+    }
+    return true;
+}
+
+bool reprojectSampleWithDepth(const float* prevFromCur16, float u, float v, float windowDepth, float curJitterNdcX, float curJitterNdcY,
+                              float prevJitterNdcX, float prevJitterNdcY, float clipA, float clipB, ReprojectedSample& out) {
+    if (prevFromCur16 == nullptr) return false;
+    if (!std::isfinite(u) || !std::isfinite(v) || !std::isfinite(windowDepth) || !std::isfinite(curJitterNdcX) || !std::isfinite(curJitterNdcY) ||
+        !std::isfinite(prevJitterNdcX) || !std::isfinite(prevJitterNdcY) || !std::isfinite(clipA) || !std::isfinite(clipB)) {
+        return false;
+    }
+    // Current sample in the unjittered clip space. The camera's jitter shifted NDC by +jitter, so
+    // the world point seen at screen UV `u,v` is at unjittered NDC (2u-1, 2v-1) - jitter; window
+    // depth is directly NDC z (2d-1). Homogeneous w is set to 1: the matrix is linear, so any
+    // non-zero scale cancels in the divide, and the scale of the real clip w is restored below.
+    const double ndcX = 2.0 * static_cast<double>(u) - 1.0 - static_cast<double>(curJitterNdcX);
+    const double ndcY = 2.0 * static_cast<double>(v) - 1.0 - static_cast<double>(curJitterNdcY);
+    const double ndcZ = 2.0 * static_cast<double>(windowDepth) - 1.0;
+    const float* m = prevFromCur16;
+    const double px = m[0] * ndcX + m[4] * ndcY + m[8] * ndcZ + m[12];
+    const double py = m[1] * ndcX + m[5] * ndcY + m[9] * ndcZ + m[13];
+    const double pz = m[2] * ndcX + m[6] * ndcY + m[10] * ndcZ + m[14];
+    const double pw = m[3] * ndcX + m[7] * ndcY + m[11] * ndcZ + m[15];
+    if (!(pw > 1e-6)) return false;  // at or behind the previous camera
+    const double nx = px / pw, ny = py / pw, nz = pz / pw;
+    // Linear view depth of the current sample: with a standard perspective matrix the window
+    // depth d has ndc z = 2d-1 = -A + B/viewDepth, so viewDepth = B / (ndc z + A).
+    const double denominator = ndcZ + static_cast<double>(clipA);
+    const double viewDepth = std::fabs(clipB) > 1e-12 && std::fabs(denominator) > 1e-12 ? static_cast<double>(clipB) / denominator : 0.0;
+    out.u = static_cast<float>((nx + 1.0) * 0.5 + static_cast<double>(prevJitterNdcX) * 0.5);
+    out.v = static_cast<float>((ny + 1.0) * 0.5 + static_cast<double>(prevJitterNdcY) * 0.5);
+    out.expectedDepth = static_cast<float>((nz + 1.0) * 0.5);
+    out.viewDepth = static_cast<float>(viewDepth);
+    return true;
+}
+
 // ---- PostProcessPipeline -------------------------------------------------------------------
 
 PostProcessPipeline::PostProcessPipeline() = default;
@@ -472,6 +590,10 @@ bool PostProcessPipeline::ensureShaders() {
     upscaleU_.prevDepth = upscaleProg_.uniform("uPrevDepth");
     upscaleU_.curDepth = upscaleProg_.uniform("uCurDepth");
     upscaleU_.depthValid = upscaleProg_.uniform("uDepthValid");
+    upscaleU_.reprojection = upscaleProg_.uniform("uReprojection");
+    upscaleU_.jitter = upscaleProg_.uniform("uJitter");
+    upscaleU_.depthLinear = upscaleProg_.uniform("uDepthLinear");
+    upscaleU_.reprojectionValid = upscaleProg_.uniform("uReprojectionValid");
     rcasU_.source = rcasProg_.uniform("uSource");
     rcasU_.targetSize = rcasProg_.uniform("uTargetSize");
     rcasU_.sharpness = rcasProg_.uniform("uSharpness");
@@ -485,6 +607,10 @@ bool PostProcessPipeline::ensureShaders() {
     frameGenU_.useReproj = frameGenProg_.uniform("uUseReproj");
     frameGenU_.historyTransform = frameGenProg_.uniform("uHistoryTransform");
     frameGenU_.frameSize = frameGenProg_.uniform("uFrameSize");
+    frameGenU_.reprojection = frameGenProg_.uniform("uReprojection");
+    frameGenU_.jitter = frameGenProg_.uniform("uJitter");
+    frameGenU_.depthLinear = frameGenProg_.uniform("uDepthLinear");
+    frameGenU_.reprojectionValid = frameGenProg_.uniform("uReprojectionValid");
     shadersReady_ = true;
     return true;
 }
@@ -536,6 +662,10 @@ bool PostProcessPipeline::ensureTarget(Target& target, int width, int height, bo
 }
 
 bool PostProcessPipeline::beginFrame(int outputWidth, int outputHeight, int internalWidth, int internalHeight, const PostProcessSettings& settings) {
+    // The caller sets this frame's depth projection after beginFrame(); what was current until
+    // now belongs to the depth history frame (needed when near/far change between frames).
+    prevDepthClipA_ = depthClipA_;
+    prevDepthClipB_ = depthClipB_;
     active_ = false;
     currentCaptured_ = false;
     settings_ = settings;
@@ -754,12 +884,17 @@ bool PostProcessPipeline::runWorldPass(gl::GLuint sourceTexture, int sourceWidth
     const gl::GLuint upscaleFbo = directUpscale ? finalFbo : upscaleTarget.fbo;
     if (!directUpscale && upscaleFbo == 0) return false;
 
+    const bool jitterActive = settings_.jitterAware && jitterSet_ && outW_ > 0 && outH_ > 0;
+    const float curJitterX = jitterActive ? jitterX_ : 0.0f;
+    const float curJitterY = jitterActive ? jitterY_ : 0.0f;
+    const float prevJitterX = jitterActive ? prevJitterX_ : 0.0f;
+    const float prevJitterY = jitterActive ? prevJitterY_ : 0.0f;
     float transform[16];
     std::memcpy(transform, historyTransform_, sizeof(transform));
-    if (settings_.jitterAware && jitterSet_ && outW_ > 0 && outH_ > 0) {
+    if (jitterActive) {
         // Re-align history: current pixels were jittered by +jitter, previous by +prevJitter.
-        transform[8] += (prevJitterX_ - jitterX_) / static_cast<float>(outW_);
-        transform[9] += (prevJitterY_ - jitterY_) / static_cast<float>(outH_);
+        transform[8] += (prevJitterX - curJitterX) / static_cast<float>(outW_);
+        transform[9] += (prevJitterY - curJitterY) / static_cast<float>(outH_);
     }
 
     const bool depthValid = historyValid && prevDepthTex != 0 && curDepthTex != 0;
@@ -783,6 +918,14 @@ bool PostProcessPipeline::runWorldPass(gl::GLuint sourceTexture, int sourceWidth
     if (upscaleU_.prevDepth >= 0) gl::Uniform1i(upscaleU_.prevDepth, 2);
     if (upscaleU_.curDepth >= 0) gl::Uniform1i(upscaleU_.curDepth, 3);
     if (upscaleU_.depthValid >= 0) gl::Uniform1f(upscaleU_.depthValid, depthValid ? 1.0f : 0.0f);
+    if (upscaleU_.reprojection >= 0) gl::UniformMatrix4fv(upscaleU_.reprojection, 1, gl::FALSE_, reprojection_);
+    if (upscaleU_.jitter >= 0) {
+        const float invW = outW_ > 0 ? 2.0f / static_cast<float>(outW_) : 0.0f;
+        const float invH = outH_ > 0 ? 2.0f / static_cast<float>(outH_) : 0.0f;
+        gl::Uniform4f(upscaleU_.jitter, curJitterX * invW, curJitterY * invH, prevJitterX * invW, prevJitterY * invH);
+    }
+    if (upscaleU_.depthLinear >= 0) gl::Uniform4f(upscaleU_.depthLinear, depthClipA_, depthClipB_, prevDepthClipA_, prevDepthClipB_);
+    if (upscaleU_.reprojectionValid >= 0) gl::Uniform1f(upscaleU_.reprojectionValid, hasCamera_ ? 1.0f : 0.0f);
     drawFullscreen();
     gl::UseProgram(0);
     resetTextureUnits();
@@ -917,11 +1060,16 @@ bool PostProcessPipeline::renderGeneratedFrame(gl::GLuint targetFbo, float alpha
 
     // Reprojection with the camera delta; when the frames were sub-pixel jittered, the same
     // (previous - current) jitter correction the temporal upscale uses re-aligns the previous frame.
+    // The depth-aware path takes the jitters separately (uJitter: current xy, previous zw) so the
+    // homography fallback and the 4x4 path always agree on whether jitter was applied.
+    const bool jitterActive = settings_.jitterAware && outW_ > 0 && outH_ > 0;
+    const float curJx = jitterActive ? frameJitter_[frameWrite_][0] : 0.0f;
+    const float curJy = jitterActive ? frameJitter_[frameWrite_][1] : 0.0f;
+    const float prevJx = jitterActive ? frameJitter_[frameWrite_ ^ 1][0] : 0.0f;
+    const float prevJy = jitterActive ? frameJitter_[frameWrite_ ^ 1][1] : 0.0f;
     float genTransform[16];
     std::memcpy(genTransform, historyTransform_, sizeof(genTransform));
-    if (settings_.jitterAware && outW_ > 0 && outH_ > 0) {
-        const float curJx = frameJitter_[frameWrite_][0], curJy = frameJitter_[frameWrite_][1];
-        const float prevJx = frameJitter_[frameWrite_ ^ 1][0], prevJy = frameJitter_[frameWrite_ ^ 1][1];
+    if (jitterActive) {
         genTransform[8] += (prevJx - curJx) / static_cast<float>(outW_);
         genTransform[9] += (prevJy - curJy) / static_cast<float>(outH_);
     }
@@ -937,6 +1085,14 @@ bool PostProcessPipeline::renderGeneratedFrame(gl::GLuint targetFbo, float alpha
     if (frameGenU_.useReproj >= 0) gl::Uniform1f(frameGenU_.useReproj, reproject ? 1.0f : 0.0f);
     if (frameGenU_.historyTransform >= 0) gl::UniformMatrix4fv(frameGenU_.historyTransform, 1, gl::FALSE_, genTransform);
     if (frameGenU_.frameSize >= 0) gl::Uniform2f(frameGenU_.frameSize, static_cast<float>(outW_), static_cast<float>(outH_));
+    if (frameGenU_.reprojection >= 0) gl::UniformMatrix4fv(frameGenU_.reprojection, 1, gl::FALSE_, reprojection_);
+    if (frameGenU_.jitter >= 0) {
+        const float invW = outW_ > 0 ? 2.0f / static_cast<float>(outW_) : 0.0f;
+        const float invH = outH_ > 0 ? 2.0f / static_cast<float>(outH_) : 0.0f;
+        gl::Uniform4f(frameGenU_.jitter, curJx * invW, curJy * invH, prevJx * invW, prevJy * invH);
+    }
+    if (frameGenU_.depthLinear >= 0) gl::Uniform4f(frameGenU_.depthLinear, depthClipA_, depthClipB_, prevDepthClipA_, prevDepthClipB_);
+    if (frameGenU_.reprojectionValid >= 0) gl::Uniform1f(frameGenU_.reprojectionValid, hasCamera_ ? 1.0f : 0.0f);
     drawFullscreen();
     gl::UseProgram(0);
     resetTextureUnits();
@@ -953,11 +1109,20 @@ void PostProcessPipeline::swapHistory() {
 }
 
 void PostProcessPipeline::setCameraMatrices(const float* previousViewProj16, const float* currentViewProj16) {
+    hasHistoryTransform_ = false;  // camera matrices replace an explicit history transform override
     if (previousViewProj16 == nullptr || currentViewProj16 == nullptr) {
         hasCamera_ = false;
         return;
     }
-    hasCamera_ = composeHistoryTransform(previousViewProj16, currentViewProj16, historyTransform_);
+    const bool haveReprojection = composeReprojectionMatrix(previousViewProj16, currentViewProj16, reprojection_);
+    const bool haveHomography = composeHistoryTransform(previousViewProj16, currentViewProj16, historyTransform_);
+    hasCamera_ = haveReprojection && haveHomography;
+}
+
+void PostProcessPipeline::setDepthProjection(float clipA, float clipB) {
+    if (!std::isfinite(clipA) || !std::isfinite(clipB)) return;
+    depthClipA_ = clipA;
+    depthClipB_ = clipB;
 }
 
 void PostProcessPipeline::setHistoryTransform(const float* matrix4x4ColumnMajor) {
@@ -1045,6 +1210,11 @@ void PostProcessPipeline::reset() {
     hasCamera_ = false;
     hasHistoryTransform_ = false;
     for (int i = 0; i < 16; ++i) historyTransform_[i] = i % 5 == 0 ? 1.0f : 0.0f;
+    for (int i = 0; i < 16; ++i) reprojection_[i] = i % 5 == 0 ? 1.0f : 0.0f;
+    depthClipA_ = -1.0001953f;
+    depthClipB_ = -0.10000977f;
+    prevDepthClipA_ = -1.0001953f;
+    prevDepthClipB_ = -0.10000977f;
     jitterSet_ = false;
     jitterX_ = jitterY_ = prevJitterX_ = prevJitterY_ = 0.0f;
     prevDepthTex_ = 0;

@@ -157,11 +157,21 @@ public:
     void swapHistory();
 
     // Optional camera data for reprojection. `previousViewProj` and `currentViewProj` are
-    // column-major 4x4 view-projection matrices of the previous and the current world frame; the
-    // transform between them is used to look the previous colour frame up where the current one
-    // came from (rotation-delta approximation, see composeHistoryTransform()).
+    // column-major 4x4 (unjittered) view-projection matrices of the previous and the current world
+    // frame. Both the full clip-space delta (composeReprojectionMatrix(), used for depth-aware
+    // reprojection so view translation/parallax and the walking bob land correctly) and the 2D UV
+    // homography fallback (composeHistoryTransform(), used when no depth is available) are derived
+    // from them. Calling this replaces any explicit history transform override.
     void setCameraMatrices(const float* previousViewProj16, const float* currentViewProj16);
     void clearCameraMatrices() { hasCamera_ = false; }
+
+    // The perspective projection's depth terms for linearising the depth textures in the
+    // disocclusion tests: `clipA`/`clipB` are m[10]/m[14] of the unjittered projection the depth
+    // was rendered with (view depth = clipB / ((2 * windowDepth - 1) + clipA)). Defaults to the
+    // near 0.05 / far 512 range; callers should set the range they actually use. Call this once
+    // per frame after beginFrame(); the previous frame's values are kept for linearising the
+    // previous depth texture, so a near/far change between frames is handled correctly.
+    void setDepthProjection(float clipA, float clipB);
 
     // Optional sub-pixel jitter (in output pixels) the caller applied to the projection of the
     // current frame. History sampling subtracts the jitter difference, which is what makes the
@@ -177,7 +187,8 @@ public:
     void setDepthTextures(gl::GLuint previousDepthTexture, gl::GLuint currentDepthTexture);
 
     // Explicit history transform override (column-major 4x4 holding a 3x3 UV homography in the top
-    // three columns, as produced by composeHistoryTransform()); replaces setCameraMatrices().
+    // three columns, as produced by composeHistoryTransform()); replaces setCameraMatrices() and
+    // disables depth-aware reprojection (the homography carries no depth information).
     void setHistoryTransform(const float* matrix4x4ColumnMajor);
     void clearHistoryTransform() { hasHistoryTransform_ = false; }
 
@@ -212,6 +223,7 @@ private:
     struct UpscaleUniforms {
         gl::GLint source = -1, sourceSize = -1, history = -1, historyValid = -1, historyBlend = -1, historyTransform = -1;
         gl::GLint prevDepth = -1, curDepth = -1, depthValid = -1;
+        gl::GLint reprojection = -1, jitter = -1, depthLinear = -1, reprojectionValid = -1;
     };
     struct RcasUniforms {
         gl::GLint source = -1, targetSize = -1, sharpness = -1;
@@ -221,6 +233,7 @@ private:
     };
     struct FrameGenUniforms {
         gl::GLint cur = -1, prev = -1, prevDepth = -1, curDepth = -1, depthValid = -1, alpha = -1, useReproj = -1, historyTransform = -1, frameSize = -1;
+        gl::GLint reprojection = -1, jitter = -1, depthLinear = -1, reprojectionValid = -1;
     };
 
     bool ensureShaders();
@@ -289,6 +302,11 @@ private:
     bool hasCamera_ = false;
     bool hasHistoryTransform_ = false;
     float historyTransform_[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float reprojection_[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    float depthClipA_ = -1.0001953f;   // current frame's projection m[10]/m[14], near 0.05/far 512 fallback
+    float depthClipB_ = -0.10000977f;
+    float prevDepthClipA_ = -1.0001953f;  // previous frame's (the depth-history frame's) m[10]/m[14]
+    float prevDepthClipB_ = -0.10000977f;
     bool jitterSet_ = false;
     float jitterX_ = 0.0f, jitterY_ = 0.0f;
     float prevJitterX_ = 0.0f, prevJitterY_ = 0.0f;

@@ -211,6 +211,184 @@ void test_post_process_pipeline_helpers() {
     CHECK(near(outputPixelJitterToNdc(0.25f, 0), 0.0f));
 }
 
+namespace {
+
+bool nearDouble(double a, double b, double eps) { return std::fabs(a - b) <= eps; }
+
+struct ProjectedPoint {
+    float u = 0.0f;
+    float v = 0.0f;
+    float depth = 0.0f;
+    float viewDepth = 0.0f;
+};
+
+ProjectedPoint projectWorldPoint(const falcon::Matrix4f& viewProj, const falcon::Matrix4f& view, float x, float y, float z) {
+    const float* m = viewProj.m.data();
+    const float cx = m[0] * x + m[4] * y + m[8] * z + m[12];
+    const float cy = m[1] * x + m[5] * y + m[9] * z + m[13];
+    const float cz = m[2] * x + m[6] * y + m[10] * z + m[14];
+    const float cw = m[3] * x + m[7] * y + m[11] * z + m[15];
+    const float* v = view.m.data();
+    const float vz = v[2] * x + v[6] * y + v[10] * z + v[14];
+    ProjectedPoint out;
+    out.u = (cx / cw + 1.0f) * 0.5f;
+    out.v = (cy / cw + 1.0f) * 0.5f;
+    out.depth = (cz / cw + 1.0f) * 0.5f;
+    out.viewDepth = -vz;
+    return out;
+}
+
+}  // namespace
+
+void test_post_process_reprojection() {
+    using namespace falcon;
+
+    // ---- presentation pacing for generated frames ----
+    CHECK(nearDouble(frameGenerationPresentIntervalSeconds(0), 1.0 / 60.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentIntervalSeconds(-10), 1.0 / 60.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentIntervalSeconds(10), 1.0 / 24.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentIntervalSeconds(5000), 1.0 / 1000.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentIntervalSeconds(240), 1.0 / 240.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentIntervalSeconds(144), 1.0 / 144.0, 1e-12));
+    const double interval = 1.0 / 240.0;
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(0.0, interval), interval, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(-0.01, interval), interval, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(std::nan(""), interval), interval, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(0.001, interval), interval - 0.001, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(interval, interval), 0.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(interval * 2.0, interval), 0.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(0.001, 0.0), 0.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(0.001, -0.004), 0.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(0.001, std::numeric_limits<double>::infinity()), 0.0, 1e-12));
+    CHECK(nearDouble(frameGenerationPresentWaitSeconds(0.001, std::nan("")), 0.0, 1e-12));
+
+    // ---- depth-aware full 4x4 camera reprojection ----
+    const float aspect = 16.0f / 9.0f;
+    const float nearPlane = 0.05f, farPlane = 512.0f;
+    const Matrix4f projection = perspective(70.0f, aspect, nearPlane, farPlane);
+    const float clipA = projection.m[10], clipB = projection.m[14];
+
+    float identity[16] = {};
+    for (int i = 0; i < 4; ++i) identity[i * 5] = 1.0f;
+    float matrix[16];
+    CHECK(composeReprojectionMatrix(identity, identity, matrix));
+    for (int i = 0; i < 16; ++i) CHECK(near(matrix[i], identity[i], 1e-6f));
+    float sentinel[16];
+    for (int i = 0; i < 16; ++i) sentinel[i] = 7.0f;
+    float singular[16] = {};
+    CHECK(!composeReprojectionMatrix(identity, singular, sentinel));
+    for (int i = 0; i < 16; ++i) CHECK(near(sentinel[i], 7.0f));
+    CHECK(!composeReprojectionMatrix(nullptr, identity, sentinel));
+
+    // Pure rotation: the 4x4 reprojection lands every world point exactly on its previous
+    // screen position at every depth, and reports its previous window depth and view depth.
+    {
+        const Matrix4f prevV = viewRotation(Look{8.0f, -3.0f});
+        const Matrix4f curV = viewRotation(Look{10.0f, -2.0f});
+        const Matrix4f prevVP = projection * prevV;
+        const Matrix4f curVP = projection * curV;
+        CHECK(composeReprojectionMatrix(prevVP.m.data(), curVP.m.data(), matrix));
+        const float points[][3] = {{0.0f, 0.0f, 12.0f}, {2.0f, 1.0f, 12.0f}, {-1.0f, -0.5f, 4.0f}, {0.5f, 0.25f, 48.0f}};
+        for (const auto& point : points) {
+            const ProjectedPoint cur = projectWorldPoint(curVP, curV, point[0], point[1], point[2]);
+            const ProjectedPoint prev = projectWorldPoint(prevVP, prevV, point[0], point[1], point[2]);
+            ReprojectedSample sample;
+            CHECK(reprojectSampleWithDepth(matrix, cur.u, cur.v, cur.depth, 0.0f, 0.0f, 0.0f, 0.0f, clipA, clipB, sample));
+            CHECK(near(sample.u, prev.u, 1e-3f) && near(sample.v, prev.v, 1e-3f));
+            CHECK(near(sample.expectedDepth, prev.depth, 1e-4f));
+            CHECK(near(sample.viewDepth, cur.viewDepth, 1e-3f));
+        }
+    }
+
+    // Walking view bob is a view-space translation (bobTransform): the old 3x3 UV homography
+    // misplaces near points by tens of pixels, while depth-aware 4x4 reprojection stays on the
+    // true previous screen position (it is depth-dependent parallax, not a 2D warp).
+    {
+        const Look look{10.0f, -2.0f};
+        const Matrix4f prevV = bobTransform(0.01f, 0.004f, 0.0f, 0.0f) * viewRotation(look);
+        const Matrix4f curV = bobTransform(-0.01f, -0.004f, 0.0f, 0.0f) * viewRotation(look);
+        const Matrix4f prevVP = projection * prevV;
+        const Matrix4f curVP = projection * curV;
+        CHECK(composeReprojectionMatrix(prevVP.m.data(), curVP.m.data(), matrix));
+        float homography[16];
+        CHECK(composeHistoryTransform(prevVP.m.data(), curVP.m.data(), homography));
+        const auto homographyUv = [&homography](float u, float v, float& outU, float& outV) {
+            const float x = homography[0] * u + homography[4] * v + homography[8];
+            const float y = homography[1] * u + homography[5] * v + homography[9];
+            const float w = homography[2] * u + homography[6] * v + homography[10];
+            outU = x / w;
+            outV = y / w;
+        };
+        float worstHomographyPixels = 0.0f;
+        const float points[][3] = {{0.0f, 0.0f, 12.0f}, {2.0f, 1.0f, 12.0f}, {-1.0f, -0.5f, 4.0f}, {0.5f, 0.25f, 48.0f}};
+        for (const auto& point : points) {
+            const ProjectedPoint cur = projectWorldPoint(curVP, curV, point[0], point[1], point[2]);
+            const ProjectedPoint prev = projectWorldPoint(prevVP, prevV, point[0], point[1], point[2]);
+            ReprojectedSample sample;
+            CHECK(reprojectSampleWithDepth(matrix, cur.u, cur.v, cur.depth, 0.0f, 0.0f, 0.0f, 0.0f, clipA, clipB, sample));
+            CHECK(near(sample.u, prev.u, 1e-3f) && near(sample.v, prev.v, 1e-3f));
+            CHECK(near(sample.expectedDepth, prev.depth, 1e-4f));
+            float hu = 0.0f, hv = 0.0f;
+            homographyUv(cur.u, cur.v, hu, hv);
+            const float errorPx = std::hypot(hu - prev.u, hv - prev.v) * 1920.0f;
+            worstHomographyPixels = std::max(worstHomographyPixels, errorPx);
+        }
+        CHECK(worstHomographyPixels > 5.0f);  // the homography approximation really is wrong under translation
+    }
+
+    // Sub-pixel projection jitter: the current sample is unjittered by the current NDC offset,
+    // reprojected, and the previous NDC jitter is re-applied; previous window depth is unaffected.
+    {
+        Camera prevCam;
+        prevCam.fov = 70.0f;
+        prevCam.look = Look{8.0f, -3.0f};
+        prevCam.jitterX = -0.0007f;
+        prevCam.jitterY = 0.0004f;
+        Camera curCam;
+        curCam.fov = 70.0f;
+        curCam.look = Look{10.0f, -2.0f};
+        curCam.jitterX = 0.0006f;
+        curCam.jitterY = -0.0005f;
+        const Matrix4f prevV = viewRotation(prevCam.look);
+        const Matrix4f curV = viewRotation(curCam.look);
+        const Matrix4f prevVPUnjittered = perspective(prevCam.fov, aspect, nearPlane, farPlane) * prevV;
+        const Matrix4f curVPUnjittered = perspective(curCam.fov, aspect, nearPlane, farPlane) * curV;
+        const Matrix4f prevVPJittered = cameraProjection(prevCam, aspect, nearPlane, farPlane) * prevV;
+        const Matrix4f curVPJittered = cameraProjection(curCam, aspect, nearPlane, farPlane) * curV;
+        CHECK(composeReprojectionMatrix(prevVPUnjittered.m.data(), curVPUnjittered.m.data(), matrix));
+        const float points[][3] = {{0.0f, 0.0f, 12.0f}, {2.0f, 1.0f, 12.0f}, {-1.0f, -0.5f, 4.0f}};
+        for (const auto& point : points) {
+            const ProjectedPoint curJittered = projectWorldPoint(curVPJittered, curV, point[0], point[1], point[2]);
+            const ProjectedPoint prevJittered = projectWorldPoint(prevVPJittered, prevV, point[0], point[1], point[2]);
+            ReprojectedSample sample;
+            CHECK(reprojectSampleWithDepth(matrix, curJittered.u, curJittered.v, curJittered.depth, curCam.jitterX, curCam.jitterY, prevCam.jitterX,
+                                           prevCam.jitterY, clipA, clipB, sample));
+            CHECK(near(sample.u, prevJittered.u, 1e-3f) && near(sample.v, prevJittered.v, 1e-3f));
+            CHECK(near(sample.expectedDepth, prevJittered.depth, 1e-4f));
+        }
+    }
+
+    // A point in front of the current camera but behind the previous one cannot be reprojected.
+    {
+        const Matrix4f prevV = viewRotation(Look{180.0f, 0.0f});
+        const Matrix4f curV = viewRotation(Look{0.0f, 0.0f});
+        const Matrix4f prevVP = projection * prevV;
+        const Matrix4f curVP = projection * curV;
+        CHECK(composeReprojectionMatrix(prevVP.m.data(), curVP.m.data(), matrix));
+        const ProjectedPoint cur = projectWorldPoint(curVP, curV, 0.0f, 0.0f, 12.0f);
+        ReprojectedSample sample;
+        CHECK(!reprojectSampleWithDepth(matrix, cur.u, cur.v, cur.depth, 0.0f, 0.0f, 0.0f, 0.0f, clipA, clipB, sample));
+    }
+
+    // Malformed inputs are rejected instead of producing a bogus sample.
+    {
+        ReprojectedSample sample;
+        CHECK(!reprojectSampleWithDepth(nullptr, 0.5f, 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, clipA, clipB, sample));
+        CHECK(!reprojectSampleWithDepth(identity, std::nanf(""), 0.5f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, clipA, clipB, sample));
+        CHECK(!reprojectSampleWithDepth(identity, 0.5f, 0.5f, std::numeric_limits<float>::infinity(), 0.0f, 0.0f, 0.0f, 0.0f, clipA, clipB, sample));
+    }
+}
+
 void test_post_process_options() {
     using namespace falcon;
 
