@@ -78,6 +78,7 @@ int main() {
     test_block_registry();
     test_light();
     test_post_process_pipeline_helpers();
+    test_post_process_reprojection();
     test_post_process_options();
     test_raycast();
     test_carried_light();

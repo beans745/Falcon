@@ -5,6 +5,7 @@
 #include "falcon/game/fps_test.hpp"
 #include "falcon/game/game_session.hpp"
 #include "falcon/game/key_binds_screen.hpp"
+#include "falcon/gfx/gfx_backend.hpp"
 #include "falcon/platform/dialog.hpp"
 #include "falcon/platform/memory.hpp"
 #include "falcon/render/lod_renderer.hpp"
@@ -879,8 +880,8 @@ void VideoSettingsScreen::refreshShaderPacks() {
 }
 
 void VideoSettingsScreen::applyShaderPack(const std::string& id) {
-    if (services_.graphicsApi != GraphicsApi::OpenGL) {
-        shaderNote_ = "Shader packs need the OpenGL renderer (Video Settings > Video > Graphics API).";
+    if (!gfxCaps().shaderPacks) {
+        shaderNote_ = "This renderer cannot run shader packs (use OpenGL or Vulkan in Video Settings > Video > Graphics API).";
         return;
     }
     // The empty id is "no pack": it must be handled before the lookup, or turning packs off would say
@@ -904,8 +905,7 @@ void VideoSettingsScreen::applyShaderPack(const std::string& id) {
             return;
         }
     }
-    // A pack can compile and still not draw (the Vulkan renderer has no packs; a pack with no usable
-    // passes is cleared): say that instead of claiming it shapes the world.
+    // A pack can compile and still not draw (a pack with no usable passes is cleared): say that instead of claiming it shapes the world.
     if (services_.shaderActive != nullptr && !services_.shaderActive()) {
         shaderNote_ = name + " is not drawing the world (this renderer cannot run it).";
         return;
@@ -946,9 +946,9 @@ const Texture2D* VideoSettingsScreen::listingImage(const std::string& url) {
 
 void VideoSettingsScreen::filesDropped(const std::vector<std::filesystem::path>& paths) {
     if (model_->searching() || model_->page != kShadersPage) return;  // (the page has to be open)
-    if (services_.graphicsApi != GraphicsApi::OpenGL) {  // (installing is fine, but say why it would not run)
+    if (!gfxCaps().shaderPacks) {  // (installing is fine, but say why it would not run)
         for (const std::filesystem::path& path : paths) installShaderPack(path);
-        shaderNote_ = "Installed; shader packs need the OpenGL renderer to run.";
+        shaderNote_ = "Installed; this renderer cannot run shader packs.";
         return;
     }
     for (const std::filesystem::path& path : paths) installShaderPack(path);
@@ -958,16 +958,16 @@ void VideoSettingsScreen::drawShaders(GuiGraphics& g, int mouseX, int mouseY) {
     const Layout& l = layout_;
     shaderCards_.clear();
 
-    // A shader pack is GLSL compiled while the game runs, and only the OpenGL renderer does that: the
-    // Vulkan renderer runs its own precompiled shaders (src/vulkan/shader_registry.hpp) and has no
-    // compiler for a pack's. The page says what to switch instead of listing packs that cannot run.
-    if (services_.graphicsApi != GraphicsApi::OpenGL) {
-        const std::string title = "Shaders need the OpenGL renderer";
+    // A shader pack is GLSL compiled while the game runs: the OpenGL renderer and the Vulkan runtime
+    // compiler (src/vulkan/glsl_compiler.cpp) do that, the other backends only run their own compiled
+    // shaders. The page says what to switch instead of listing packs that cannot run.
+    if (!gfxCaps().shaderPacks) {
+        const std::string title = "Shaders are not available with this renderer";
         int y = l.listY + l.listHeight / 2 - 20;
         g.text(title, static_cast<float>(l.listX + (l.listWidth - g.textWidth(title, true)) / 2), static_cast<float>(y), kWhite, true, false, true);
         y += 18;
-        for (const char* line : {"Vulkan only runs Falcon's own compiled shaders.",
-                                 "Switch Graphics API to OpenGL (Video Settings > Video),",
+        for (const char* line : {"This renderer cannot compile shader packs.",
+                                 "Switch Graphics API to OpenGL or Vulkan (Video Settings > Video),",
                                  "then come back here to choose or install a pack."}) {
             g.text(line, static_cast<float>(l.listX + std::max(0, (l.listWidth - g.textWidth(line)) / 2)), static_cast<float>(y), 0xFFC0C0C0u);
             y += 12;

@@ -138,6 +138,10 @@ void GameSession::renderLocalMobs(const std::array<double, 3>& camPos) {
         pose.baby = m.baby();
         pose.scale = m.renderScale();
         pose.variant = m.variant;
+        if (m.trader) {  // (the clothes of the biome and the profession's layers: VillagerProfessionLayer)
+            pose.profession = m.trader->profession;
+            pose.professionLevel = m.trader->level;
+        }
         pose.tamed = m.tamed || m.mount.cold;  // (a cold strider has a picture of its own, as a tamed wolf does)
         pose.sheared = m.sheared;
         pose.saddled = m.mount.saddled;

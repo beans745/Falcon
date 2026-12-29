@@ -732,11 +732,11 @@ int Client::run() {
             shaderPipeline.clear();
             return;
         }
-        // The Vulkan renderer takes only its own ahead-of-time shaders (see src/vulkan/shader_registry.hpp):
-        // a pack's GLSL cannot be compiled for it, so none is applied there (the Shaders page says so).
+        // Shader packs are GLSL compiled while the game runs: OpenGL and Vulkan can do that, the other
+        // backends only run their own compiled shaders (the Shaders page says so).
         if (!gfxCaps().shaderPacks) {
             shaderPipeline.clear();
-            falcon::log::line("shaders: '%s' needs the OpenGL 3.3 renderer; this graphics API cannot run it\n", id.c_str());
+            falcon::log::line("shaders: '%s' needs a renderer that compiles GLSL at run time; this graphics API cannot run it\n", id.c_str());
             return;
         }
         const ShaderPackInfo* pack = shaderPacks.find(id);
@@ -1029,6 +1029,11 @@ int Client::run() {
     const bool postfxTrace = std::getenv("FALCON_POSTFX_TRACE") != nullptr;
     double postfxTraceLastMillis = -1.0e9;
     std::uint64_t postfxTraceFrames = 0, postfxTraceGenerated = 0, postfxTraceSwaps = 0;
+    // Frame-generation presentation pacing (vsync off): each generated frame and the real frame
+    // that follows are spaced one display interval apart so the compositor samples them in order
+    // instead of catching a random frame of a back-to-back swap burst (temporal wobble).
+    bool havePacedSwap = false;
+    Clock::time_point lastPacedSwap{};
 
     bool lastFocused = window.focused();
     // The scripted keys: a tap (--key CODE@SECONDS) is let go of one frame after it is pressed, so that the tick of the frame it lands in
@@ -1722,6 +1727,7 @@ int Client::run() {
             // to the camera, so position does not enter it).
             const IrisFrame postCamera = session->irisFrame(worldW, worldH, static_cast<float>(millis / 1000.0), 0);
             const Matrix4f postViewProj = postCamera.projection * postCamera.view;
+            postProcess.setDepthProjection(postCamera.projection.m[10], postCamera.projection.m[14]);
             if (postHasPrevViewProj) {
                 postProcess.setCameraMatrices(postPrevViewProj.m.data(), postViewProj.m.data());
             } else {
@@ -1801,10 +1807,34 @@ int Client::run() {
         // Frame Generation Multiplier: 0..11 per rendered frame, scheduled fractionally), with the
         // same HUD drawn over each so the HUD and menus do not flicker. Window only, and never
         // while recording, capturing, benchmarking or hidden (those must see only real frames).
-        // All K generated frames are presented back-to-back (no sleep between them; the loop stays
-        // uncapped when vsync is off), then the real world frame is put back once before the real
-        // HUD and all screenshot/record paths below.
-        if (postfxFrame && recordFbo == 0 && !recording && !options_.capturePath && !options_.benchmark && !window.background()) {
+        // Then the real world frame is put back once before the real HUD and all screenshot/record
+        // paths below. With vsync off the swaps are paced to the display interval (each generated
+        // frame and the real frame gets its own refresh); with vsync on swapBuffers paces itself.
+        const bool frameGenPresent = postfxFrame && postSettings.frameGeneration && recordFbo == 0 && !recording && !options_.capturePath && !options_.benchmark && !window.background();
+        const auto swapPaced = [&]() {
+            if (frameGenPresent && !gameOptions.enableVsync) {
+                const double interval = frameGenerationPresentIntervalSeconds(window.refreshRate());
+                if (havePacedSwap) {
+                    const double elapsed = std::chrono::duration<double>(Clock::now() - lastPacedSwap).count();
+                    const double wait = frameGenerationPresentWaitSeconds(elapsed, interval);
+                    if (wait > 0.0) {
+                        const auto deadline = lastPacedSwap + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(interval));
+                        // Sleep most of the wait, then spin the last stretch: missing a vblank by
+                        // a hair would show the frame one refresh late and break the cadence.
+                        constexpr double kSpinSeconds = 0.0015;
+                        if (wait > kSpinSeconds) std::this_thread::sleep_for(std::chrono::duration<double>(wait - kSpinSeconds));
+                        while (Clock::now() < deadline) std::this_thread::yield();
+                    }
+                }
+                window.swapBuffers();
+                lastPacedSwap = Clock::now();
+                havePacedSwap = true;
+                return;
+            }
+            window.swapBuffers();
+            havePacedSwap = false;
+        };
+        if (frameGenPresent) {
             const int generatedCount = postProcess.takeGeneratedFrameCount();
             int generatedShown = 0;
             for (int i = 0; i < generatedCount; ++i) {
@@ -1812,7 +1842,7 @@ int Client::run() {
                 ++generatedShown;
                 ++postfxTraceGenerated;
                 drawGui();
-                window.swapBuffers();
+                swapPaced();
                 ++postfxTraceSwaps;
             }
             if (generatedShown > 0) {
@@ -1903,7 +1933,7 @@ int Client::run() {
             window.show();
         }
 #endif
-        window.swapBuffers();
+        swapPaced();
         ++postfxTraceSwaps;
         ++postfxTraceFrames;
         if (postfxTrace && millis - postfxTraceLastMillis >= 1000.0) {

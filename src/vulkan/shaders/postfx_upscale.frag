@@ -6,6 +6,10 @@ layout(std140, set = 0, binding = 0) uniform Block {
     float uHistoryBlend;
     mat4 uHistoryTransform;
     float uDepthValid;
+    mat4 uReprojection;
+    vec4 uJitter;
+    vec4 uDepthLinear;
+    float uReprojectionValid;
 } u;
 layout(set = 1, binding = 0) uniform sampler2D uSource;
 layout(set = 1, binding = 1) uniform sampler2D uHistory;
@@ -23,6 +27,38 @@ vec3 crWeights(float f) {
     vec3 w = vec3(crKernel(-1.0 - f), crKernel(-f), crKernel(1.0 - f));
     float s = w.x + w.y + w.z;
     return s > 0.0001 ? w / s : vec3(0.0, 1.0, 0.0);
+}
+float linearDepth(float d, float a, float b) {
+    return b / ((d * 2.0 - 1.0) + a);
+}
+bool reprojectHistory(vec2 uv, out vec2 huv, out float confidence) {
+    confidence = 0.0;
+    if (u.uReprojectionValid > 0.5 && u.uDepthValid > 0.5) {
+        float dCur = texture(uCurDepth, uv).r;
+        vec2 ndc = uv * 2.0 - 1.0 - u.uJitter.xy;
+        vec4 hp = u.uReprojection * vec4(ndc, dCur * 2.0 - 1.0, 1.0);
+        if (hp.w <= 0.0001) return false;
+        huv = (hp.xy / hp.w + 1.0) * 0.5 + u.uJitter.zw * 0.5;
+        if (huv.x < 0.0 || huv.x > 1.0 || huv.y < 0.0 || huv.y > 1.0) return false;
+        float dPrev = texture(uPrevDepth, huv).r;
+        float expected = linearDepth(dCur, u.uDepthLinear.x, u.uDepthLinear.y) * hp.w;
+        float actual = linearDepth(dPrev, u.uDepthLinear.z, u.uDepthLinear.w);
+        float rel = abs(actual - expected) / max(max(actual, expected), 0.001);
+        confidence = 1.0 - smoothstep(0.08, 0.25, rel);
+        return true;
+    }
+    vec4 hp = u.uHistoryTransform * vec4(uv, 1.0, 0.0);
+    if (abs(hp.z) <= 0.00001) return false;
+    huv = hp.xy / hp.z;
+    if (huv.x < 0.0 || huv.x > 1.0 || huv.y < 0.0 || huv.y > 1.0) return false;
+    confidence = 1.0;
+    if (u.uDepthValid > 0.5) {
+        float linCur = linearDepth(texture(uCurDepth, uv).r, u.uDepthLinear.x, u.uDepthLinear.y);
+        float linPrev = linearDepth(texture(uPrevDepth, huv).r, u.uDepthLinear.z, u.uDepthLinear.w);
+        float rel = abs(linPrev - linCur) / max(max(linPrev, linCur), 0.001);
+        confidence *= 1.0 - smoothstep(0.08, 0.25, rel);
+    }
+    return true;
 }
 void main() {
     vec2 srcSize = max(u.uSourceSize, vec2(1.0));
@@ -46,21 +82,13 @@ void main() {
         }
     }
     if (u.uHistoryValid > 0.5) {
-        vec4 hp = u.uHistoryTransform * vec4(vUv, 1.0, 0.0);
-        if (abs(hp.z) > 0.00001) {
-            vec2 huv = hp.xy / hp.z;
-            if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0) {
-                vec3 hist = texture(uHistory, huv).rgb;
-                hist = clamp(hist, nbrMin, nbrMax);
-                float blend = clamp(u.uHistoryBlend, 0.0, 0.9);
-                if (u.uDepthValid > 0.5) {
-                    float dCur = texture(uCurDepth, vUv).r;
-                    float dPrev = texture(uPrevDepth, huv).r;
-                    float rel = abs(dCur - dPrev) / max(max(dCur, 1e-4), max(dPrev, 1e-4));
-                    blend *= 1.0 - smoothstep(0.05, 0.25, rel);
-                }
-                col = mix(col, hist, blend);
-            }
+        vec2 huv;
+        float confidence;
+        if (reprojectHistory(vUv, huv, confidence) && confidence > 0.0) {
+            vec3 hist = texture(uHistory, huv).rgb;
+            hist = clamp(hist, nbrMin, nbrMax);
+            float blend = clamp(u.uHistoryBlend, 0.0, 0.9) * confidence;
+            col = mix(col, hist, blend);
         }
     }
     fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
