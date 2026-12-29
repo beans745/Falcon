@@ -102,6 +102,9 @@ if(WIN32)
 else()
     # HTTP/1.1 over OpenSSL (the part the game shares: src/platform/tls_http.cpp), SHA-1 and SHA-256 on OpenSSL, the folders by system.
     find_package(Threads REQUIRED)
+    if(APPLE)
+        set(OPENSSL_USE_STATIC_LIBS TRUE)  # (the game's rule too: no Homebrew libssl.3.dylib on the player's Mac)
+    endif()
     find_package(OpenSSL 1.1.1 REQUIRED)
     target_sources(falcon_launcher_core PRIVATE
         src/http_posix.cpp

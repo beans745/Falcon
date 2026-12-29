@@ -132,8 +132,12 @@ The same launcher and the same page, as a `FalconLauncher.app` bundle:
   It is fixed-size; the sign-in is a normal titled window, as there.
 - **Tokens:** `account.bin` is a file only the user can read (mode 0600 in a 0700 folder), as on Linux; signing out deletes it.
 - **Folders:** `~/Library/Application Support/Falcon` (`FALCON_LAUNCHER_HOME` overrides it). The game's files go there and are passed to the client with `--assets`.
-- **Build:** `brew install openssl@3 ninja` and Node.js, then `cmake --preset release -DCMAKE_PREFIX_PATH="$(brew --prefix openssl@3)" -DFALCON_BUILD_LAUNCHER=ON` and
+- **Build:** `brew install openssl@3 ninja` and Node.js, then `cmake --preset release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 -DCMAKE_PREFIX_PATH="$(brew --prefix openssl@3)" -DFALCON_BUILD_LAUNCHER=ON` and
   `cmake --build --preset launcher`. The result is `dist-launcher/FalconLauncher.app`. The macOS CI (`.github/workflows/macos.yml`) builds it and draws the UI off-screen with `--mock --screenshot`.
+  **Homebrew is only a build tool:** OpenSSL is linked from Homebrew's static `libssl.a` / `libcrypto.a` into both `FalconLauncher` and the embedded client,
+  so the bundle runs on a Mac with no Homebrew and nothing else installed (the CI step "Only macOS's own libraries" fails the build if either names a
+  non-system dylib, which is how Homebrew's `/usr/local/opt/openssl@3/lib/libssl.3.dylib` once stopped it at launch). The app's floor is macOS 12
+  (Monterey), matching `LSMinimumSystemVersion` in `launcher/src/Info.plist.in`; CI checks the binary's `minos` against it.
   A release needs the bundle signed and notarised as a whole (Developer ID + `notarytool`); the Windows Authenticode step has no Mac equivalent here.
 
 ## What it costs

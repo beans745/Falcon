@@ -121,13 +121,20 @@ if(FALCON_WASM_MODS)
     FetchContent_MakeAvailable(wasm3)
 endif()
 
-# OpenSSL on a Mac is Homebrew's, in a prefix that is not searched by default.
-if(APPLE AND NOT OPENSSL_ROOT_DIR)
-    foreach(_falcon_brew "/opt/homebrew/opt/openssl@3" "/usr/local/opt/openssl@3")
-        if(EXISTS "${_falcon_brew}/lib/libssl.dylib")
-            set(OPENSSL_ROOT_DIR "${_falcon_brew}")
-        endif()
-    endforeach()
+# OpenSSL on a Mac is Homebrew's, in a prefix that is not searched by default. Link Homebrew's static archives (libssl.a, libcrypto.a) into the executables:
+# a dynamic link records Homebrew's own path (/usr/local/opt/openssl@3/lib/libssl.3.dylib), which a player's Mac does not have, and dyld stops
+# FalconLauncher - and the client embedded in it - before main() runs ("Check with the developer to make sure FalconLauncher works with this version of
+# macOS"). The released Linux build makes the same choice with FALCON_STATIC_OPENSSL. OPENSSL_USE_STATIC_LIBS is also seen by launcher/CMakeLists.txt,
+# whose find_package(OpenSSL) comes after this one and reuses the static imported targets.
+if(APPLE)
+    set(OPENSSL_USE_STATIC_LIBS TRUE)
+    if(NOT OPENSSL_ROOT_DIR)
+        foreach(_falcon_brew "/opt/homebrew/opt/openssl@3" "/usr/local/opt/openssl@3")
+            if(EXISTS "${_falcon_brew}/lib/libssl.a" AND EXISTS "${_falcon_brew}/lib/libcrypto.a")
+                set(OPENSSL_ROOT_DIR "${_falcon_brew}")
+            endif()
+        endforeach()
+    endif()
 endif()
 
 # The Vulkan renderer (src/vulkan/): only the headers are needed to build it. The loader is looked for when the game starts, so a PC without Vulkan still runs the game on OpenGL.
@@ -419,8 +426,9 @@ if(WIN32)
     target_link_libraries(falcon_base PRIVATE user32 psapi dwmapi winmm winhttp)  # message boxes, console attach; memory use; dark title bar; the ownership check
     include(cmake/legacy_tls.cmake)  # TLS 1.2 where WinHTTP has none (XP)
 elseif(APPLE)
-    # A Mac: HTTPS (the ownership check, the session server, skins) and the cryptography of a server in online mode are OpenSSL's (Homebrew's); GLFW brings in the
-    # Cocoa, IOKit and CoreVideo frameworks its window needs.
+    # A Mac: HTTPS (the ownership check, the session server, skins) and the cryptography of a server in online mode are OpenSSL's (Homebrew's static
+    # archives, linked in - see OPENSSL_USE_STATIC_LIBS at the top; nothing of Homebrew's is needed on the player's Mac); GLFW brings in the Cocoa, IOKit and
+    # CoreVideo frameworks its window needs.
     find_package(Threads REQUIRED)
     find_package(OpenSSL 1.1.1 REQUIRED)
     target_sources(falcon_base PRIVATE src/platform/tls_http.cpp src/platform/http1.cpp)  # HTTPS: the part the game and the launcher share

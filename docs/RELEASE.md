@@ -65,10 +65,16 @@ project can obtain (organisation or individual validation). Notes:
 Once a certificate exists, the recommended flow is: `git tag vX.Y.Z` → `tools\release_windows.ps1 -Sign -CertThumbprint … -Publisher "…"`
 → `gh release upload`.
 
-The macOS bundle is **not signed or notarised** by `macos.yml`, so Gatekeeper stops it: the player has to right-click → Open the
-first time (or `xattr -dr com.apple.quarantine FalconLauncher.app`). Signing it means a Developer ID certificate and
+The macOS bundle is **not signed or notarised** by `macos.yml`, so Gatekeeper stops it: the player has to allow it once — on macOS 15 and later
+open System Settings → Privacy & Security → Open Anyway after the first attempt (right-click → Open works on older versions), or clear the
+quarantine flag with `xattr -dr com.apple.quarantine FalconLauncher.app`. Signing it means a Developer ID certificate and
 `codesign --deep --options runtime` followed by `xcrun notarytool submit` and `xcrun stapler staple`, with the App Sandbox off
 (the client writes its own worlds and reads the player's `.minecraft`). There is no equivalent of `verifyFileSignature` on macOS.
+
+The macOS download is built for macOS 12 (Monterey) and later, Intel x86_64 (Apple silicon runs it under Rosetta). It carries OpenSSL inside
+(both the launcher and the embedded client link Homebrew's static `libssl.a` / `libcrypto.a`); no Homebrew install is needed on the player's Mac.
+`macos.yml` fails the build if `Falcon`, `build/licensed/Falcon` or `FalconLauncher` names a dylib outside `/usr/lib` and `/System/Library`, or if
+the binary's `minos` is newer than the `LSMinimumSystemVersion` in `Info.plist`.
 
 ## What the launcher verifies at run time
 
