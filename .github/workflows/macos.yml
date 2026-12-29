@@ -10,13 +10,18 @@ on:
     tags: ['v*']  # (a release's tag: the build is attached to that release); no path filter, so a tag always runs
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: 'Intel runner label (macos-15-intel; macos-26-intel when the 15 image is busy)'
+        default: 'macos-15-intel'
+        type: string
 
 permissions:
   contents: write  # (to attach the build to a release)
 
 jobs:
   build:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 60  # (a stuck step must fail, not run for six hours)
     steps:
       - uses: actions/checkout@v4
