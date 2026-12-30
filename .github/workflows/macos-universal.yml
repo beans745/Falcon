@@ -3,6 +3,8 @@
 name: macOS Universal
 
 on:
+  push:
+    branches: ['ci/macos-universal']
   workflow_dispatch:
 
 permissions:
