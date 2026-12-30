@@ -13,6 +13,7 @@ constexpr std::uint32_t kMagic = 0x07230203u;
 enum Op : std::uint32_t {
     OpName = 5,
     OpMemberName = 6,
+    OpEntryPoint = 15,
     OpTypeBool = 20,
     OpTypeInt = 21,
     OpTypeFloat = 22,
@@ -74,6 +75,8 @@ bool reflectSpirv(const std::uint32_t* words, std::size_t count, SpirvInfo& out,
     std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> memberOffsets, memberStrides;
     std::map<std::uint32_t, std::uint32_t> arrayStrides;
     std::map<std::uint32_t, bool> builtIns;
+    // The globals the entry point names (SPIR-V 1.4+ lists every one it statically uses): anything else glslang emitted was declared but never read.
+    std::map<std::uint32_t, bool> active;
     std::map<std::uint32_t, std::uint64_t> constants;
     std::map<std::uint32_t, Type> types;
     struct Variable {
@@ -93,6 +96,17 @@ bool reflectSpirv(const std::uint32_t* words, std::size_t count, SpirvInfo& out,
         switch (op) {
             case OpName: names[w[1]] = readString(w + 2, length - 2); break;
             case OpMemberName: memberNames[{w[1], w[2]}] = readString(w + 3, length - 3); break;
+            case OpEntryPoint: {
+                // execution model, entry point id, name (null-terminated, padded to a word), then the interface ids.
+                std::size_t nameWords = 0;
+                while (3 + nameWords < length) {
+                    const std::uint32_t word = w[3 + nameWords];
+                    ++nameWords;
+                    if ((word & 0xFFu) == 0 || ((word >> 8) & 0xFFu) == 0 || ((word >> 16) & 0xFFu) == 0 || ((word >> 24) & 0xFFu) == 0) break;
+                }
+                for (std::size_t i = 3 + nameWords; i < length; ++i) active[w[i]] = true;
+                break;
+            }
             case OpDecorate:
                 if (w[2] == DecLocation) locations[w[1]] = w[3];
                 else if (w[2] == DecBinding) bindings[w[1]] = w[3];
@@ -288,6 +302,10 @@ bool reflectSpirv(const std::uint32_t* words, std::size_t count, SpirvInfo& out,
             };
             if (!flatten(pointee, std::string(), 0)) return false;
         } else if (v.storage == ScUniformConstant) {
+            // glslang keeps every uniform the source declares, used or not. Reporting an unused one (glslang may decorate it at binding 0) would make glGetUniformLocation hand out a location for a sampler the program never reads, and glUniform1i would then clobber a real sampler's unit.
+            if (active.count(v.id) == 0) continue;
+            const auto binding = bindings.find(v.id);
+            if (binding == bindings.end()) continue;
             std::uint32_t sampledOrImage = pointee;
             const auto foundType = types.find(sampledOrImage);
             if (foundType != types.end() && foundType->second.op == OpTypeSampledImage) {
@@ -302,7 +320,7 @@ bool reflectSpirv(const std::uint32_t* words, std::size_t count, SpirvInfo& out,
             if (image != types.end() && image->second.op == OpTypeImage) {
                 SpirvInfo::Sampler s;
                 s.name = names[v.id];
-                s.binding = bindings[v.id];
+                s.binding = binding->second;
                 const std::uint32_t dim = image->second.b;
                 const bool arrayed = image->second.c != 0;
                 s.kind = dim == 3 ? 3 : (dim == 2 ? 2 : (arrayed ? 1 : 0));

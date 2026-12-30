@@ -5,7 +5,9 @@
 #include <SPIRV/GlslangToSpv.h>
 
 #include <cstring>
+#include <map>
 #include <mutex>
+#include <set>
 
 namespace falcon::vulkan {
 
@@ -14,6 +16,7 @@ namespace {
 constexpr std::uint32_t kOpName = 5;
 constexpr std::uint32_t kOpDecorate = 71;
 constexpr std::uint32_t kDecLocation = 30;
+constexpr std::uint32_t kDecBinding = 33;
 
 void ensureGlslang() {
     static std::once_flag once;
@@ -74,6 +77,61 @@ void applyBoundLocations(std::vector<std::uint32_t>& words, const std::map<std::
             }
         }
         at += length;
+    }
+}
+
+// glslang's auto-mapped sampler bindings start from scratch in every stage. A sampler both stages use (a pack's screen pass can fetch a buffer in its vertex shader that its fragment shader also samples) then lands on one binding in the vertex shader and another in the fragment shader, and the vertex binding can collide with a different fragment sampler: the vertex fetch quietly reads the wrong buffer. Give every sampler one binding per program, shared by both stages, and keep vertex-only samplers clear of the fragment's.
+void reconcileSamplerBindings(std::vector<std::uint32_t>& vertex, std::vector<std::uint32_t>& fragment) {
+    const auto collect = [](const std::vector<std::uint32_t>& words) {
+        std::map<std::uint32_t, std::string> names;
+        for (std::size_t at = 5; at < words.size();) {
+            const std::uint32_t head = words[at];
+            const std::uint32_t op = head & 0xFFFFu;
+            const std::size_t length = head >> 16;
+            if (length == 0 || at + length > words.size()) break;
+            if (op == kOpName && length >= 3) {
+                std::string name;
+                for (std::size_t i = 0; i < length - 2; ++i) {
+                    for (int byte = 0; byte < 4; ++byte) {
+                        const char ch = static_cast<char>((words[at + 2 + i] >> (8 * byte)) & 0xFF);
+                        if (ch == '\0') break;
+                        name.push_back(ch);
+                    }
+                }
+                names[words[at + 1]] = std::move(name);
+            }
+            at += length;
+        }
+        std::map<std::string, std::size_t> offsets;  // (sampler name -> index of its Binding decoration's value in words; only the used samplers carry one)
+        for (std::size_t at = 5; at < words.size();) {
+            const std::uint32_t head = words[at];
+            const std::uint32_t op = head & 0xFFFFu;
+            const std::size_t length = head >> 16;
+            if (length == 0 || at + length > words.size()) break;
+            if (op == kOpDecorate && length >= 4 && words[at + 2] == kDecBinding) {
+                const auto named = names.find(words[at + 1]);
+                if (named != names.end()) offsets[named->second] = at + 3;
+            }
+            at += length;
+        }
+        return offsets;
+    };
+    const std::map<std::string, std::size_t> vertexBindings = collect(vertex);
+    const std::map<std::string, std::size_t> fragmentBindings = collect(fragment);
+    if (vertexBindings.empty()) return;
+    std::set<std::uint32_t> used;
+    for (const auto& entry : fragmentBindings) used.insert(fragment[entry.second]);
+    std::uint32_t next = 1;
+    for (const auto& entry : vertexBindings) {
+        const auto shared = fragmentBindings.find(entry.first);
+        if (shared != fragmentBindings.end()) {
+            vertex[entry.second] = fragment[shared->second];
+            continue;
+        }
+        while (used.count(next) != 0) ++next;
+        vertex[entry.second] = next;
+        used.insert(next);
+        ++next;
     }
 }
 
@@ -143,6 +201,7 @@ bool compileGlslProgram(const std::string& vertexSource, const std::string& frag
     }
     applyBoundLocations(out.vertex, options.vertexLocations);
     applyBoundLocations(out.fragment, options.fragmentLocations);
+    reconcileSamplerBindings(out.vertex, out.fragment);
     return true;
 }
 
