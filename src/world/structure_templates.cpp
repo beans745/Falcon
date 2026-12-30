@@ -53,8 +53,9 @@ std::array<int, 3> transformAboutPivot(int x, int y, int z, const std::array<int
 // The `zero` corner placeTemplate wants for a piece whose template is turned about `pivot`: turning about the pivot is
 // turning about the corner and moving the corner by (pivot - rotation(pivot)).
 std::array<int, 3> zeroForPivot(int x, int y, int z, const std::array<int, 3>& pivot, int rotation) {
+    // StructureTemplate.transform leaves y alone, so the pivot's y does not move the piece: the corner's y stays at y.
     const std::array<int, 3> turned = transformAboutPivot(pivot[0], 0, pivot[2], {0, 0, 0}, rotation);
-    return {x + pivot[0] - turned[0], y + pivot[1] - turned[1], z + pivot[2] - turned[2]};
+    return {x + pivot[0] - turned[0], y, z + pivot[2] - turned[2]};
 }
 
 // StructureTemplate.getBoundingBox(pos, rotation, pivot, Mirror.NONE): the box a piece covers.
@@ -199,8 +200,75 @@ std::vector<std::pair<std::array<int, 3>, Block>> Structures::stampPiece(Placer&
         placed.push_back({{x, y, z}, state});
         at.put(x - at.ox, y, z - at.oz, state);
     };
+    // A chest, barrel or other container the template gave a LootTable: its loot is rolled when the chunk is first played
+    // (the game's LootTable in the block entity's NBT; template chests with an empty Items list and no table stay empty).
+    target.setBlockEntity = [&](int x, int y, int z, const NbtTag& nbt) {
+        std::string table = nbt.getString("LootTable");
+        if (table.empty()) return;
+        if (table.rfind("minecraft:", 0) == 0) table.erase(0, 10);
+        const std::int64_t seed = nbt.getInt("LootTableSeed", 0);
+        at.lootAtWorld(x, y, z, table, seed, seed != 0);
+    };
     (void)worldgen::placeTemplate(*templ, piece.processors, registry_, nullptr, zero[0], zero[1], zero[2], piece.rotation, target,
                                   piece.mirror ? 2 : 0, palette);
+    // Data markers (structure_block[mode=DATA]) are skipped by placeTemplate with the other structure blocks; the game's
+    // pieces handle them after placing: each metadata names a chest (and the loot table it gets) or an entity. The chest
+    // half is done here, for the pieces that come through stampPiece: the igloo's hidden chest, a shipwreck's or the
+    // End's chest under the marker, an ocean ruin's chest in the marker's place, a mansion's chest with its facing.
+    {
+        const auto upper = [](std::string s) {
+            for (char& c : s) {
+                if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            }
+            return s;
+        };
+        for (const worldgen::StructureTemplate::Block& block : templ->blocks) {
+            const std::string& stateText = templ->palette[block.palette];
+            if (stateText.rfind("minecraft:structure_block", 0) != 0 || !block.hasNbt) continue;
+            if (upper(block.nbt.getString("mode")) != "DATA") continue;
+            const int bx = piece.mirror != 0 ? -block.x : block.x;
+            const std::array<int, 3> local = worldgen::rotateAboutCorner(bx, block.y, block.z, piece.rotation & 3);
+            const int wx = zero[0] + local[0], wy = zero[1] + local[1], wz = zero[2] + local[2];
+            const int lx = wx - at.ox, lz = wz - at.oz;
+            const std::string meta = block.nbt.getString("metadata");
+            // The piece's handleDataMarker replaces the marker block itself; the marker is never left as terrain.
+            at.put(lx, wy, lz, Block::Air);
+            if (piece.name == "igloo/bottom" && meta == "chest") {
+                at.lootAtWorld(wx, wy - 1, wz, "chests/igloo_chest");
+            } else if (piece.name.rfind("shipwreck/", 0) == 0) {
+                if (meta == "map_chest") at.lootAtWorld(wx, wy - 1, wz, "chests/shipwreck_map");
+                else if (meta == "treasure_chest") at.lootAtWorld(wx, wy - 1, wz, "chests/shipwreck_treasure");
+                else if (meta == "supply_chest") at.lootAtWorld(wx, wy - 1, wz, "chests/shipwreck_supply");
+            } else if (piece.name.rfind("underwater_ruin/", 0) == 0) {
+                if (meta == "chest") {
+                    // OceanRuinPiece.handleDataMarker: a chest in the marker's place, waterlogged when under water.
+                    bool water = false;
+                    if (lx >= 0 && lx < 16 && lz >= 0 && lz < 16 && wy >= kMinY && wy < kMaxY) {
+                        water = registry_.state(at.chunk.at(lx, wy, lz)).has(kStateWater);
+                    }
+                    const Block chestState = registry_.parse(water ? "chest[waterlogged=true]" : "chest").value_or(Block::Air);
+                    if (!registry_.isAir(chestState)) {
+                        at.put(lx, wy, lz, chestState);
+                        at.lootAtWorld(wx, wy, wz,
+                                        piece.name.rfind("underwater_ruin/big_", 0) == 0 ? "chests/underwater_ruin_big" : "chests/underwater_ruin_small");
+                    }
+                }
+            } else if (piece.name.rfind("woodland_mansion/", 0) == 0) {
+                if (meta.rfind("Chest", 0) == 0) {
+                    static constexpr const char* kFacings[4] = {"north", "east", "south", "west"};
+                    const std::string_view want = meta == "ChestWest" ? "west" : meta == "ChestEast" ? "east" : meta == "ChestSouth" ? "south" : "north";
+                    const int base = want == "east" ? 1 : want == "south" ? 2 : want == "west" ? 3 : 0;
+                    const Block chestState = registry_.parse(std::string("chest[facing=") + kFacings[(base + (piece.rotation & 3)) & 3] + "]").value_or(Block::Air);
+                    if (!registry_.isAir(chestState)) {
+                        at.put(lx, wy, lz, chestState);
+                        at.lootAtWorld(wx, wy, wz, "chests/woodland_mansion");
+                    }
+                }
+            } else if (piece.name.rfind("end_city/", 0) == 0) {
+                if (meta.rfind("Chest", 0) == 0) at.lootAtWorld(wx, wy - 1, wz, "chests/end_city_treasure");
+            }
+        }
+    }
     if (piece.cap <= 0 || placed.empty()) return placed;
     // CappedProcessor.finalizeProcessing: one positional random over the piece's own position picks `cap` of the piece's
     // blocks, in a shuffled order, and the rule runs on those; every other block keeps what the template gave it.
@@ -445,7 +513,6 @@ void Structures::iglooPieces(Placer& at) const {
     // column by construction, so one shift serves them all.
     const std::array<int, 3> ref = transformAboutPivot(3 - top.offset[0], 0, -top.offset[2], top.pivot, rotation);
     const int shift = worldSurfaceAt(baseX + ref[0], baseZ + ref[2]) - 90 - 1;
-    std::vector<std::pair<std::array<int, 3>, Block>> topPlaced;
     for (const Part& part : parts) {
         TemplatePiece piece;
         piece.name = part.name;
@@ -454,22 +521,29 @@ void Structures::iglooPieces(Placer& at) const {
         piece.x = baseX + part.offset[0];
         piece.y = 90 + part.offset[1] - part.below + shift;
         piece.z = baseZ + part.offset[2];
-        if (part.name == top.name) topPlaced = stampPiece(at, piece);
-        else (void)stampPiece(at, piece);
+        (void)stampPiece(at, piece);
     }
-    // IglooPiece.postProcess: a snow block under the middle of the igloo's floor, unless the template left that place empty
-    // or put a ladder there.
-    const int snowX = baseX + top.offset[0] + ref[0];
-    const int snowY = 90 + shift - 1;
-    const int snowZ = baseZ + top.offset[2] + ref[2];
-    for (const auto& [pos, state] : topPlaced) {
-        if (pos[0] == snowX && pos[1] == snowY && pos[2] == snowZ) {
-            if (registry_.type(state).name == "minecraft:ladder" || registry_.isAir(state)) return;
-            break;
+    // IglooPiece.postProcess: the top piece puts a snow block at templatePosition + transform((3, 0, 5)) unless the block
+    // below that position is air or a ladder (the lid of the hidden ladder shaft). The reference position is the pivot (3,5)
+    // of the template, so it stays put through every rotation; the block itself is at the shifted templatePosition y.
+    const std::array<int, 3> snowRel = transformAboutPivot(3, 0, 5, top.pivot, rotation);
+    const int snowX = baseX + snowRel[0];
+    const int snowY = 90 + shift;
+    const int snowZ = baseZ + snowRel[2];
+    const int snowCx = snowX - at.chunkX * 16, snowCz = snowZ - at.chunkZ * 16;
+    if (snowCx >= 0 && snowCx < 16 && snowCz >= 0 && snowCz < 16 && snowY >= kMinY && snowY < kMaxY) {
+        // The pieces below the top have already been stamped into at.edits: read the block under the snow from those edits
+        // first (a ladder from a middle piece sits there in an igloo with a laboratory), then from the chunk itself.
+        Block below = at.chunk.at(snowCx, snowY - 1, snowCz);
+        for (const Edit& edit : at.edits) {
+            if (edit.y == snowY - 1 && edit.x == snowCx && edit.z == snowCz) below = edit.block;
+        }
+        const std::string& belowName = registry_.type(below).name;
+        if (!registry_.isAir(below) && belowName != "ladder") {
+            const Block snow = registry_.parse("snow_block").value_or(Block::Air);
+            if (!registry_.isAir(snow)) at.put(snowX - at.ox, snowY, snowZ - at.oz, snow);
         }
     }
-    const Block snow = registry_.parse("snow_block").value_or(Block::Air);
-    if (!registry_.isAir(snow)) at.put(snowX - at.ox, snowY, snowZ - at.oz, snow);
 }
 
 // RuinedPortalStructure + RuinedPortalPiece: one of the game's thirteen portal templates, mirrored half the time and turned,

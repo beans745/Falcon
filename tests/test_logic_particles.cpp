@@ -5,6 +5,7 @@
 #include "falcon/render/particle_system.hpp"
 #include "falcon/render/particle_emitters.hpp"
 #include "falcon/world/chunk.hpp"
+#include "falcon/world/melee.hpp"
 #include "test_logic.hpp"
 
 #include <cmath>
@@ -14,8 +15,8 @@ namespace {
 
 bool near(double a, double b, double tolerance = 1.0e-9) { return std::fabs(a - b) <= tolerance; }
 
-// A particle with no picture of its own: the tick maths does not care, but the pool refuses one with nothing to draw (sheet -1 and layer -1), so these carry a
-// block layer they never use here.
+// A particle with no picture of its own: the tick maths does not care, but the pool's render lists skip one with nothing to draw (sheet -1 and layer -1),
+// so these carry a block layer they never use here.
 falcon::Particle makeParticle(double x, double y, double z) {
     falcon::Particle p;
     p.x = p.px = x;
@@ -423,6 +424,146 @@ void testParticleBatch() {
 
 // The emitters (render/particle_emitters.hpp): the rate a tick over time, each shape, each motion, the ramp of the colour over the emitter's life, the anchor that
 // follows the player, the duration that ends it, and the counter that says how many of its particles the pool's cap threw away.
+// GustParticle and GustSeedParticle (GustParticle.java, GustSeedParticle.java, ParticleTypes overrideLimiter flags): the wind wisps and the
+// invisible seeds that put them out. No assets are loaded here, so a gust is made without a picture (the pool keeps it for the tick maths; the
+// renderer has nothing to draw) and the seeds need no picture at all.
+void testGustParticles() {
+    using namespace falcon;
+
+    // gust: still, full bright, 12 + nextInt(4) ticks through the 12 sprites, quad size 1.0.
+    {
+        ParticleSystem engine;
+        LCHECK(engine.spawnNamed("gust", 4.0, 5.0, 6.0, 0.3, -0.2, 0.1) == 1);
+        LCHECK(engine.count() == 1);
+        const Particle& g = engine.particles().front();
+        LCHECK(g.sheet < 0 && g.layer < 0);  // (no assets here: kept as a no-picture particle, never drawn)
+        LCHECK(g.size == 1.0f);
+        LCHECK(g.lifetime >= 12.0 && g.lifetime <= 15.0 && g.lifetime == static_cast<int>(g.lifetime));
+        LCHECK(g.vx == 0.0 && g.vy == 0.0 && g.vz == 0.0);
+        LCHECK(g.fullBright && g.lifeFrames && !g.collide);
+        LCHECK(g.frameCount == 12 && g.frame == 0);
+        const int life = static_cast<int>(g.lifetime);
+        for (int tick = 1; tick <= 15; ++tick) {
+            engine.tick(nullptr);
+            if (tick >= life) {
+                LCHECK(engine.count() == 0);
+                continue;
+            }
+            const Particle& now = engine.particles().front();
+            LCHECK(now.x == 4.0 && now.y == 5.0 && now.z == 6.0);  // (GustParticle.tick only ages and steps the sprite)
+            LCHECK(now.age == static_cast<double>(tick));
+            LCHECK(now.frame == (tick * (now.frameCount - 1)) / life);
+        }
+    }
+    // small_gust: the same, scaled to 0.15 and seven sprites.
+    {
+        ParticleSystem engine;
+        LCHECK(engine.spawnNamed("small_gust", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) == 1);
+        const Particle& g = engine.particles().front();
+        LCHECK(near(g.size, 0.15f, 1.0e-6));
+        LCHECK(g.frameCount == 7 && g.fullBright && g.lifeFrames && !g.collide);
+        LCHECK(g.vx == 0.0 && g.vy == 0.0 && g.vz == 0.0);
+        LCHECK(g.lifetime >= 12.0 && g.lifetime <= 15.0);
+    }
+    // ParticleTypes.GUST and the two emitters override the limiter (true); SMALL_GUST does not (false).
+    {
+        ParticleSystem engine;
+        engine.setSpawnPolicy([](double, double, double) { return false; });
+        LCHECK(engine.spawnNamed("gust", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) == 1);
+        LCHECK(engine.spawnNamed("small_gust", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) == 0);
+        LCHECK(engine.spawnNamed("small_gust", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, true) == 1);
+        LCHECK(engine.spawnNamed("gust_emitter_large", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) == 1);
+        LCHECK(engine.spawnNamed("gust_emitter_small", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0) == 1);
+        LCHECK(engine.count() == 4);
+    }
+    // gust_emitter_large: (scale 3.0, lifetime 7, delay 0) -> 3 gust particles every tick for 7 ticks = 21, then gone.
+    {
+        ParticleSystem engine;
+        LCHECK(engine.spawnNamed("gust_emitter_large", 10.0, 20.0, 30.0, 0.0, 0.0, 0.0) == 1);
+        const Particle& seed = engine.particles().front();
+        LCHECK(seed.sheet < 0 && seed.layer < 0 && seed.alive());
+        LCHECK(seed.lifetime == 7.0);
+        for (int tick = 1; tick <= 7; ++tick) {
+            engine.tick(nullptr);
+            LCHECK(engine.count() == (tick < 7 ? 1u : 0u) + static_cast<std::size_t>(tick) * 3u);
+        }
+        LCHECK(engine.count() == 21);
+        for (const Particle& p : engine.particles()) {
+            LCHECK(p.sheet < 0 && p.layer < 0);
+            LCHECK(p.x >= 7.0 && p.x <= 13.0 && p.y >= 17.0 && p.y <= 23.0 && p.z >= 27.0 && p.z <= 33.0);
+            LCHECK(p.vx == 0.0 && p.vy == 0.0 && p.vz == 0.0);
+            LCHECK(p.frameCount == 12 && p.size == 1.0f);
+        }
+        engine.tick(nullptr);
+        LCHECK(engine.count() == 21);  // (none of the children has reached its 12..15 tick life yet)
+    }
+    // gust_emitter_small: (scale 1.0, lifetime 3, delay 2) -> emits at age 0 only: 3 gust particles, nothing at ages 1 and 2, removed at 3.
+    {
+        ParticleSystem engine;
+        LCHECK(engine.spawnNamed("gust_emitter_small", 0.0, 64.0, 0.0, 0.0, 0.0, 0.0) == 1);
+        LCHECK(engine.particles().front().lifetime == 3.0);
+        engine.tick(nullptr);
+        LCHECK(engine.count() == 4);  // seed + 3 gust
+        engine.tick(nullptr);
+        LCHECK(engine.count() == 4);  // no emission at age 1
+        engine.tick(nullptr);
+        LCHECK(engine.count() == 3);  // seed gone after its third tick, still no emission at age 2
+        for (const Particle& p : engine.particles()) {
+            LCHECK(p.x >= -1.0 && p.x <= 1.0 && p.y >= 63.0 && p.y <= 65.0 && p.z >= -1.0 && p.z <= 1.0);
+            LCHECK(p.frameCount == 12);
+        }
+        LCHECK(engine.spawnNamed("gust_emitter_small", 0.0, 64.0, 0.0, 0.0, 0.0, 0.0) == 1);
+        LCHECK(engine.count() == 4);
+        engine.clear();
+        LCHECK(engine.count() == 0);
+    }
+}
+
+// ParticleUtils.spawnSmashAttackParticles (level event 2013, the mace's smash) and TerrainParticle.DustPillarProvider: the block's centre half a
+// block up is the origin; the first loop (data / 3) is the dusty pillar, the second (data / 1.5) a ring 3.5 blocks out one radian at a time;
+// each particle is a bit of the block's picture with its speed replaced by the Gaussian draws, x/z over 30 and y the burst's own y speed plus
+// the vertical Gaussian over 2, and a lifetime of 20 + nextInt(20).
+void testSmashParticles() {
+    using namespace falcon;
+    const SmashAttackBurst burst = smashAttackBurst(10, 63, -4, 750);
+    LCHECK(near(burst.x, 10.5) && near(burst.y, 64.0) && near(burst.z, -3.5));
+    LCHECK(burst.pillarCount == 250 && burst.ringCount == 500);
+    // The loops test `(float)i < (float)data / n`, so a count that does not divide evenly rounds up.
+    LCHECK(smashAttackBurst(0, 0, 0, 0).pillarCount == 0 && smashAttackBurst(0, 0, 0, 0).ringCount == 0);
+    LCHECK(smashAttackBurst(0, 0, 0, 1).pillarCount == 1 && smashAttackBurst(0, 0, 0, 1).ringCount == 1);
+    LCHECK(smashAttackBurst(0, 0, 0, 4).pillarCount == 2 && smashAttackBurst(0, 0, 0, 4).ringCount == 3);
+    // First loop: Gaussian / 2 scatter in x and z around the centre, y the centre itself, speeds each Gaussian * 0.2.
+    const MeleeParticleSpawn pillar = smashAttackPillar(burst, 2.0, -4.0, 1.0, -2.0, 0.5);
+    LCHECK(near(pillar.x, 11.5) && near(pillar.z, -5.5) && near(pillar.y, 64.0));
+    LCHECK(near(pillar.vx, 0.2 * 1.0, 1.0e-7) && near(pillar.vy, 0.2 * -2.0, 1.0e-7) && near(pillar.vz, 0.2 * 0.5, 1.0e-7));
+    // Second loop: 3.5 cos(i) and 3.5 sin(i) added to the centre, scatter as before, speeds each Gaussian * 0.05.
+    const MeleeParticleSpawn ring0 = smashAttackRing(burst, 0, 0.0, 0.0, 2.0, 4.0, -6.0);
+    LCHECK(near(ring0.x, 10.5 + 3.5) && near(ring0.z, -3.5) && near(ring0.y, 64.0));
+    LCHECK(near(ring0.vx, 0.05 * 2.0, 1.0e-7) && near(ring0.vy, 0.05 * 4.0, 1.0e-7) && near(ring0.vz, 0.05 * -6.0, 1.0e-7));
+    const MeleeParticleSpawn ring1 = smashAttackRing(burst, 1, 1.0, 2.0, 0.0, 0.0, 0.0);
+    LCHECK(near(ring1.x, 10.5 + 3.5 * std::cos(1.0) + 0.5) && near(ring1.z, -3.5 + 3.5 * std::sin(1.0) + 1.0));
+
+    // dust_pillar: the block's picture dimmed to 0.6 * tint, speed (gx / 30, ySpeed + gy / 2, gz / 30), lifetime 20 + nextInt(20), gravity 1,
+    // colliding, a quarter of the picture cut at texU/texV in [0, 3), and it asks the spawn policy like any non-forced particle.
+    {
+        ParticleSystem engine;
+        engine.spawnDustPillar(1.5, 2.0, 3.5, 0.125, 3.0, -2.0, 6.0, 4, 0x804020);
+        LCHECK(engine.count() == 1);
+        const Particle& p = engine.particles().front();
+        LCHECK(p.x == 1.5 && p.y == 2.0 && p.z == 3.5);
+        LCHECK(near(p.vx, 3.0 / 30.0) && near(p.vy, 0.125 - 1.0) && near(p.vz, 6.0 / 30.0));
+        LCHECK(p.lifetime >= 20.0 && p.lifetime <= 39.0 && p.lifetime == static_cast<int>(p.lifetime));
+        LCHECK(p.size >= 0.05f && p.size <= 0.1f && p.layer == 4);
+        LCHECK(p.gameGravity == 1.0f && p.collide);
+        LCHECK(near(p.color[0], 0.6 * (0x80 / 255.0), 1.0e-6) && near(p.color[1], 0.6 * (0x40 / 255.0), 1.0e-6) &&
+               near(p.color[2], 0.6 * (0x20 / 255.0), 1.0e-6));
+        LCHECK(p.texU >= 0.0f && p.texU < 3.0f && p.texV >= 0.0f && p.texV < 3.0f);
+        engine.setSpawnPolicy([](double, double, double) { return false; });
+        engine.spawnDustPillar(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 4, 0xFFFFFF);
+        LCHECK(engine.count() == 1);
+    }
+}
+
 void testParticleEmitters() {
     using namespace falcon;
 

@@ -572,6 +572,7 @@ add_library(falcon_core
     src/world/trading.cpp
     src/world/potions.cpp
     src/world/enchantments.cpp
+    src/world/melee.cpp
     src/world/anvil.cpp
     src/world/stations.cpp
     src/world/chunk_cache.cpp

@@ -115,6 +115,8 @@ private:
         int chunkX, chunkZ;
         int ox, oy, oz;  // the middle of the footprint, at the ground level the building stands on
         std::vector<Edit> edits;
+        // Containers this building put in the chunk whose loot table is rolled when the chunk is first played (Chunk::pendingLoot).
+        std::vector<PendingLoot> loot;
         // The building's own dice, seeded from the seed and the place, so every chunk that draws a part of the same building
         // draws the same building (a chunk only keeps the edits that fall inside it).
         std::uint64_t rng = 1;
@@ -126,6 +128,10 @@ private:
         [[nodiscard]] bool biomeIs(int lx, int lz, const std::string& name) const;
         void put(int lx, int ly, int lz, Block block) const;
         void clear(int lx, int ly, int lz) const;
+        // Notes that the container at this local position (the chunk's own coordinates, as put() takes them) has a loot
+        // table to roll: only when the position is in the chunk being built.
+        void lootAt(int lx, int ly, int lz, const std::string& table, std::int64_t seed = 0, bool hasSeed = false) const;
+        void lootAtWorld(int x, int y, int z, const std::string& table, std::int64_t seed = 0, bool hasSeed = false) const;
         void box(int x0, int y0, int z0, int x1, int y1, int z1, Block block) const;
         void hollow(int x0, int y0, int z0, int x1, int y1, int z1) const;
         // A post from `ly` down to the ground, so what stands on legs reaches the ground whatever the ground is doing.

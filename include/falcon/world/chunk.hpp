@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -95,11 +96,22 @@ struct BiomeGrid {
     }
 };
 
+// A container a structure placed whose loot table has not been rolled yet: the game's loot table path under
+// data/minecraft/loot_table ("chests/ruined_portal") and the seed its roll is pinned to (the template's LootTableSeed;
+// 0 means no seed was given). The game session turns these into block storages the first time it sees the chunk.
+struct PendingLoot {
+    int x = 0, y = 0, z = 0;  // world coordinates
+    std::string table;
+    std::int64_t seed = 0;
+    bool hasSeed = false;
+};
+
 // A column of 24 sections.
 struct Chunk {
     std::array<SectionPtr, kSectionCount> sections;
     std::shared_ptr<const BiomeGrid> biomes;  // null for chunks that have no biome data (Superflat)
     std::shared_ptr<const ChunkLight> light;  // null until the light engine has done this chunk
+    std::vector<PendingLoot> pendingLoot;     // containers the structures in this chunk placed with a loot table to roll
     [[nodiscard]] Block at(int x, int y, int z) const;  // x, z in 0..15, y a world height
     [[nodiscard]] SectionPtr snapshotSection(std::size_t index) const;
     [[nodiscard]] std::size_t memoryBytes() const;

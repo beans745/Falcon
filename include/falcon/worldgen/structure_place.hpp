@@ -80,6 +80,9 @@ struct PlacementTarget {
     // draws from it as the game's fossil does; a structure has none and the draw is the block's own position seed. Empty
     // when there is no stream.
     std::function<float()> nextFloat;
+    // Called right after `set` for a template block that carries block-entity NBT (a chest's loot table, a furnace's
+    // contents, a sign's text). Structure blocks and jigsaw connectors never reach it: they are not placed blocks.
+    std::function<void(int, int, int, const NbtTag&)> setBlockEntity;
 };
 struct PlacementStats {
     int placed = 0;

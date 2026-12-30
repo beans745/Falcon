@@ -73,6 +73,11 @@ struct JigsawSpec {
 struct PlacedStructureBlock {
     int x = 0, y = 0, z = 0;  // world coordinates
     Block state = Block::Air;
+    // A container whose template named a loot table (LootTable in its block entity NBT): the table's path under
+    // data/minecraft/loot_table and the LootTableSeed it was pinned to (0 / none: drawn fresh when rolled).
+    std::string lootTable;
+    std::int64_t lootSeed = 0;
+    bool hasLootSeed = false;
 };
 
 struct JigsawResult {

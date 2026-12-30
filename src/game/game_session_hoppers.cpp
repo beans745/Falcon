@@ -66,7 +66,7 @@ std::vector<std::pair<std::array<int, 3>, BlockStorage*>> GameSession::hopperCon
         case StorageKind::BrewingStand: break;
         default: return out;
     }
-    out.emplace_back(std::array<int, 3>{x, y, z}, &storages_.ensure({x, y, z}, kind));
+    out.emplace_back(std::array<int, 3>{x, y, z}, &containerStorage({x, y, z}, kind));
     if (kind == StorageKind::Chest && registry_->get(block, "type") != "single") {
         // ChestBlock.getConnectedDirection: a left half's partner is clockwise of its facing, a right half's the other way.
         const std::string_view facing = registry_->get(block, "facing");
@@ -78,7 +78,7 @@ std::vector<std::pair<std::array<int, 3>, BlockStorage*>> GameSession::hopperCon
         }
         const Block other = renderer_.level().block(x + dx, y, z + dz);
         if (registry_->state(other).block == registry_->state(block).block && registry_->get(other, "type") != "single")
-            out.emplace_back(std::array<int, 3>{x + dx, y, z + dz}, &storages_.ensure({x + dx, y, z + dz}, kind));
+            out.emplace_back(std::array<int, 3>{x + dx, y, z + dz}, &containerStorage({x + dx, y, z + dz}, kind));
     }
     return out;
 }

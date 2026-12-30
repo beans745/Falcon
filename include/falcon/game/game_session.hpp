@@ -36,6 +36,8 @@
 #include "falcon/world/books.hpp"
 #include "falcon/world/maps.hpp"
 #include "falcon/world/enchantments.hpp"
+#include "falcon/world/melee.hpp"
+#include "falcon/world/recipes.hpp"
 #include "falcon/world/anvil.hpp"
 #include "falcon/world/stations.hpp"
 #include "falcon/world/fishing.hpp"
@@ -641,6 +643,12 @@ private:
     bool hopperCollect(int x, int y, int z, BlockStorage& hopper);
     [[nodiscard]] std::vector<std::pair<std::array<int, 3>, BlockStorage*>> hopperContainers(int x, int y, int z);
     void tickSpawners();  // BaseSpawner.serverTick for every spawner whose chunk is loaded
+    // Containers a structure left with a loot table (Chunk::pendingLoot): adopted into storages_ when their chunk loads,
+    // and rolled (BlockLoot::roll + fillLootContainer) the first time anything looks inside.
+    void adoptPendingLoot();
+    void adoptChunkLoot(const Chunk& chunk);
+    void prepareLootStorage(BlockStorage& storage);
+    BlockStorage& containerStorage(const std::array<int, 3>& pos, StorageKind kind);
     [[nodiscard]] std::string defaultSpawnerMob(int x, int y, int z) const;
     // ---- dispensers and droppers (game_session_dispensers.cpp) ----
     // DispenserBlock.tick -> DispenserBlockEntity.dispenseFrom: the firing that a rising redstone edge scheduled four ticks
@@ -1259,15 +1267,18 @@ private:
     void drawBossBars(GuiGraphics& g, int guiWidth, int guiHeight);
     void tickPortal();
     void tickDragonFight();
-    void attackMob(int id);  // the player hits a mob: the damage the held item and the attack cooldown give, the knockback, the sounds
-    // Player.attack's damage now, for any thing that is hit: the item's attack damage scaled by the charge of the cooldown (0.2 to 1),
-    // half as much again for a critical hit, and a mace's falling smash.
-    struct Blow {
-        float damage = 0.0f;
-        float strength = 0.0f;  // how far the attack had charged, 0..1 (the sound and a sprint's second push use it)
-        bool crit = false;
-    };
-    [[nodiscard]] Blow blowDamage();
+    void attackMob(int id);  // the player hits a mob: Player.attack's blow, the extra knockback, sweep, mace smash, post-attack effects, sounds
+    // Player.attack's numbers from the current state (world/melee.hpp): the held item's attack damage and speed scaled by the attack
+    // cooldown, enchantments (sharpness/smite/bane, density), the mace smash, the crit and the sweep test. No side effects.
+    [[nodiscard]] MeleeResult blowDamage(bool targetLiving, std::string_view victimSpecies = {});
+    // The main-hand item's post-attack enchantment effects (EnchantmentHelper.doPostAttackEffectsWithItemSource): fire aspect on the
+    // struck mob (`mobId`, -1 when the thing struck is not a mob) and Wind Burst's explosion centred on the player. The attacker's
+    // fall distance is read as it stands: the mace's postHurtEnemy reset comes after.
+    void applyPostAttackEffects(const ItemStack& held, int mobId);
+    // Player.attack's doSweepAttack for a landed blow on `victimBox`: the sweep sound plays first, then every other eligible living body
+    // in reach of the victim's box is hurt, pushed along the look and given the weapon's post-attack effects; the arc particle is always
+    // spawned. `victimMobId` is the struck mob's id (-1 when the thing struck is not a mob).
+    void sweepAttack(const MeleeResult& result, const ItemStack& held, const EnchantmentRegistry* registry, const Aabb& victimBox, int victimMobId);
     // How far the attack has charged (the attack indicator draws this, and a hit's damage is scaled by it).
     [[nodiscard]] float attackStrengthScale();
     void mobHitsPlayer(float amount, double fromX, double fromZ, float knockback);
@@ -1414,6 +1425,7 @@ private:
     };
     std::map<int, MapPicture> mapTextures_;
     std::unordered_set<ChunkPos, ChunkPosHash> spawnerScanned_;  // loaded chunks already searched for spawner blocks
+    std::unordered_set<ChunkPos, ChunkPosHash> lootScanned_;     // loaded chunks whose Chunk::pendingLoot has been moved into storages_
     Player player_;
 
     Inventory inventory_;
@@ -1808,6 +1820,7 @@ private:
     std::shared_ptr<const SpawnTables> spawnTables_;  // what spawns in each biome (world/spawn_tables.hpp)
     bool spawnTablesRead_ = false;
     std::unique_ptr<AnimalFoods> animalFoods_;    // what each animal eats, from the game's item tags (world/breeding.hpp); null when there are none
+    std::unique_ptr<ItemTags> itemTags_;          // the game's item tags (world/recipes.hpp): swords for the sweep, and the rest
     int tradeMobId_ = 0;                          // the villager the open window belongs to
     int tradeSelection_ = -1;                     // the offer chosen in that window (MerchantMenu.selectionHint)
     SimpleContainer tradeSlots_{3};               // MerchantMenu's tradeContainer: the two costs and the result the window shows

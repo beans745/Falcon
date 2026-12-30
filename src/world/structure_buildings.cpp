@@ -69,7 +69,10 @@ void Structures::pyramid(Placer& at) const {
     at.hollow(-3, oy + 1, -3, 3, oy + 3, 3);
     at.box(-3, oy, -3, 3, oy, 3, sandstone);
     if (!registry_.isAir(chest)) {
-        for (const auto& [x, z] : {std::pair{-2, -2}, std::pair{2, -2}, std::pair{-2, 2}, std::pair{2, 2}}) at.put(x, oy + 1, z, chest);
+        for (const auto& [x, z] : {std::pair{-2, -2}, std::pair{2, -2}, std::pair{-2, 2}, std::pair{2, 2}}) {
+            at.put(x, oy + 1, z, chest);
+            at.lootAt(x, oy + 1, z, "chests/desert_pyramid");
+        }
     }
     // The shaft: three blocks square from the top of the pyramid down into the room, with its neck one block wide at the top.
     at.hollow(0, oy + 4, 0, 0, oy + 11, 0);
@@ -97,7 +100,10 @@ bool Structures::villageFromTemplates(Placer& at, const std::string& variant) co
     if (!placed.started || placed.blocks.empty()) return false;
     falcon::log::line("structure: %s from the game's templates: %d pieces, %zu blocks, %d connectors unfilled\n", variant.c_str(), placed.pieces,
                       placed.blocks.size(), placed.connectorsLeft);
-    for (const worldgen::PlacedStructureBlock& block : placed.blocks) at.put(block.x - at.ox, block.y, block.z - at.oz, block.state);
+    for (const worldgen::PlacedStructureBlock& block : placed.blocks) {
+        at.put(block.x - at.ox, block.y, block.z - at.oz, block.state);
+        if (!block.lootTable.empty()) at.lootAtWorld(block.x, block.y, block.z, block.lootTable, block.lootSeed, block.hasLootSeed);
+    }
     return true;
 }
 
@@ -304,7 +310,10 @@ void Structures::mansion(Placer& at) const {
     at.clear(1, oy + 1, kz);
     at.clear(0, oy + 2, kz);
     at.clear(1, oy + 2, kz);
-    if (!registry_.isAir(chest)) at.put(kx - 1, oy + 1, -kz + 1, chest);
+    if (!registry_.isAir(chest)) {
+        at.put(kx - 1, oy + 1, -kz + 1, chest);
+        at.lootAt(kx - 1, oy + 1, -kz + 1, "chests/woodland_mansion");
+    }
     for (int i = 0; i < 3; ++i) {
         const int x0 = -kx + i * 2, x1 = kx - i * 2, z0 = -kz + i * 2, z1 = kz - i * 2;
         if (x0 > x1 || z0 > z1) break;
@@ -341,6 +350,8 @@ void Structures::junglePyramid(Placer& at) const {
     if (!registry_.isAir(chest)) {
         at.put(-1, oy + 4, -1, chest);
         at.put(1, oy + 4, 1, chest);
+        at.lootAt(-1, oy + 4, -1, "chests/jungle_temple");
+        at.lootAt(1, oy + 4, 1, "chests/jungle_temple");
     }
     at.hollow(0, oy + 4, 0, 0, oy + 6, 0);  // (the shaft from the top down into it)
     if (!registry_.isAir(vine)) {
@@ -420,8 +431,14 @@ void Structures::abandonedCamp(Placer& at) const {
     at.put(0, oy + 5, 0, wool);
     // The camp: the fire, the chest under the tent, the barrel and the hay beside it, and a log to sit on.
     if (!registry_.isAir(campfire)) at.put(0, oy + 1, 3, campfire);
-    if (!registry_.isAir(chest)) at.put(1, oy + 1, 1, chest);
-    if (!registry_.isAir(barrel)) at.put(4, oy + 1, 0, barrel);
+    if (!registry_.isAir(chest)) {
+        at.put(1, oy + 1, 1, chest);
+        at.lootAt(1, oy + 1, 1, "chests/abandoned_camp_common_chest");
+    }
+    if (!registry_.isAir(barrel)) {
+        at.put(4, oy + 1, 0, barrel);
+        at.lootAt(4, oy + 1, 0, "barrels/abandoned_camp_barrel");
+    }
     if (!registry_.isAir(hay)) {
         at.put(0, oy + 1, -1, hay);
         at.put(0, oy + 2, -1, hay);
@@ -486,6 +503,7 @@ void Structures::buriedTreasure(Placer& at) const {
     if (registry_.isAir(chest)) return;
     const int oy = at.oy;
     at.put(0, oy - 3, 0, chest);
+    at.lootAt(0, oy - 3, 0, "chests/buried_treasure");
     at.clear(0, oy - 2, 0);
     at.put(0, oy - 1, 0, sand);
     at.put(0, oy, 0, sand);

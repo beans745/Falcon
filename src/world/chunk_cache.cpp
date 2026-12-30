@@ -13,11 +13,20 @@ namespace falcon {
 
 namespace {
 
-constexpr unsigned char kFormat = 1;
+// 1: sections and biomes. 2: the same, then the containers a structure left with a loot table to roll (Chunk::pendingLoot).
+constexpr unsigned char kFormat = 2;
 
 void put16(std::vector<unsigned char>& out, unsigned v) {
     out.push_back(static_cast<unsigned char>(v & 0xFF));
     out.push_back(static_cast<unsigned char>((v >> 8) & 0xFF));
+}
+void put32(std::vector<unsigned char>& out, unsigned v) {
+    put16(out, v & 0xFFFF);
+    put16(out, (v >> 16) & 0xFFFF);
+}
+void put64(std::vector<unsigned char>& out, std::uint64_t v) {
+    put32(out, static_cast<unsigned>(v & 0xFFFFFFFFu));
+    put32(out, static_cast<unsigned>(v >> 32));
 }
 
 struct Reader {
@@ -31,6 +40,14 @@ struct Reader {
     unsigned u16() {
         const unsigned lo = u8();
         return lo | (u8() << 8);
+    }
+    unsigned u32() {
+        const unsigned lo = u16();
+        return lo | (u16() << 16);
+    }
+    std::uint64_t u64() {
+        const std::uint64_t lo = u32();
+        return lo | (static_cast<std::uint64_t>(u32()) << 32);
     }
     void bytes(unsigned char* dst, std::size_t n) {
         if (static_cast<std::size_t>(end - p) < n) { bad = true; return; }
@@ -67,6 +84,17 @@ std::vector<unsigned char> ChunkCache::compress(const Chunk& chunk) {
     }
     raw.push_back(chunk.biomes ? 1 : 0);
     if (chunk.biomes) raw.insert(raw.end(), chunk.biomes->ids.begin(), chunk.biomes->ids.end());
+    // Format 2: the pending loot containers (world position, seed, loot table path).
+    put32(raw, static_cast<unsigned>(chunk.pendingLoot.size()));
+    for (const PendingLoot& loot : chunk.pendingLoot) {
+        put32(raw, static_cast<unsigned>(loot.x));
+        put32(raw, static_cast<unsigned>(loot.y));
+        put32(raw, static_cast<unsigned>(loot.z));
+        put64(raw, static_cast<std::uint64_t>(loot.seed));
+        raw.push_back(loot.hasSeed ? 1 : 0);
+        put16(raw, static_cast<unsigned>(loot.table.size()));
+        raw.insert(raw.end(), loot.table.begin(), loot.table.end());
+    }
 
     int length = 0;
     unsigned char* deflated = stbi_zlib_compress(raw.data(), static_cast<int>(raw.size()), &length, 6);
@@ -93,7 +121,8 @@ std::shared_ptr<Chunk> ChunkCache::decompress(const std::vector<unsigned char>& 
         raw = bytes;
     }
     Reader r{raw.data(), raw.data() + raw.size()};
-    if (r.u8() != kFormat) return nullptr;
+    const unsigned format = r.u8();
+    if (format != 1 && format != 2) return nullptr;
     auto chunk = std::make_shared<Chunk>();
     for (SectionPtr& slot : chunk->sections) {
         const unsigned kind = r.u8();
@@ -124,6 +153,23 @@ std::shared_ptr<Chunk> ChunkCache::decompress(const std::vector<unsigned char>& 
         auto grid = std::make_shared<BiomeGrid>();
         r.bytes(grid->ids.data(), grid->ids.size());
         chunk->biomes = std::move(grid);
+    }
+    if (format >= 2) {
+        const unsigned count = r.u32();
+        if (count > 4096) return nullptr;  // (a chunk larger than this cache record is not one this program wrote)
+        for (unsigned i = 0; i < count && !r.bad; ++i) {
+            PendingLoot loot;
+            loot.x = static_cast<int>(r.u32());
+            loot.y = static_cast<int>(r.u32());
+            loot.z = static_cast<int>(r.u32());
+            loot.seed = static_cast<std::int64_t>(r.u64());
+            loot.hasSeed = r.u8() != 0;
+            const unsigned n = r.u16();
+            if (n > 512) { r.bad = true; break; }
+            loot.table.resize(n);
+            r.bytes(reinterpret_cast<unsigned char*>(loot.table.data()), n);
+            if (!r.bad) chunk->pendingLoot.push_back(std::move(loot));
+        }
     }
     return r.bad ? nullptr : chunk;
 }
@@ -168,6 +214,7 @@ std::shared_ptr<Chunk> ChunkCache::take(ChunkPos pos) {
         auto chunk = std::make_shared<Chunk>();
         chunk->sections = e.held->sections;
         chunk->biomes = e.held->biomes;
+        chunk->pendingLoot = e.held->pendingLoot;
         return chunk;  // (no light: it is made again)
     }
     return decompress(e.packed);

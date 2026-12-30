@@ -78,7 +78,17 @@ bool Structures::placeTemplate(Placer& at, const char* name, int dx, int dy, int
         worldgen::rotateTemplatePosition(lx, lz, templ->size, quarter);
         const std::string& stateText = templ->palette[block.palette];
         // A data marker is not a block of the template (BlockIgnoreProcessor): the chest it speaks of is the block under it, already there.
-        if (stateText.rfind("minecraft:structure_block", 0) == 0) continue;
+        if (stateText.rfind("minecraft:structure_block", 0) == 0) {
+            // EndCityPiece.handleDataMarker: a "Chest..." marker gives the chest under it the End city's treasure table.
+            if (block.hasNbt && block.nbt.getString("metadata").rfind("Chest", 0) == 0) {
+                std::string mode = block.nbt.getString("mode");
+                for (char& c : mode) {
+                    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+                }
+                if (mode == "DATA") at.lootAt(dx + lx, dy + ly - 1, dz + lz, "chests/end_city_treasure");
+            }
+            continue;
+        }
         const Block state = worldgen::rotateBlockState(registry_, registry_.parse(stateText).value_or(Block::Air), quarter);
         // The templates list their air as well (a city's rooms are cut out with it), so air is written as a hole.
         if (!registry_.isAir(state)) at.put(dx + lx, dy + ly, dz + lz, state);
@@ -411,7 +421,10 @@ void Structures::fortress(Placer& at) const {
                 }
             }
         }
-        if (!registry_.isAir(chest)) at.put(xc + halfX - 1, at.oy, zc + halfZ - 1, chest);
+        if (!registry_.isAir(chest)) {
+            at.put(xc + halfX - 1, at.oy, zc + halfZ - 1, chest);
+            at.lootAt(xc + halfX - 1, at.oy, zc + halfZ - 1, "chests/nether_bridge");
+        }
         if (!registry_.isAir(soulsand)) at.put(xc - halfX + 1, at.oy - 1, zc + halfZ - 1, soulsand);
     };
 

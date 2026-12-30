@@ -1,4 +1,4 @@
-// The blocks of a mineshaft: MineshaftPieces' four pieces' postProcess, run the way StructureStart.placeInChunk runs them -
+﻿// The blocks of a mineshaft: MineshaftPieces' four pieces' postProcess, run the way StructureStart.placeInChunk runs them -
 // one piece after another, for the chunk whose writable area the piece's box reaches, drawing from the chunk's decoration
 // random. See include/falcon/worldgen/structure_mineshaft.hpp.
 //
@@ -14,6 +14,8 @@
 #include "falcon/worldgen/structure_jigsaw.hpp"  // rotateBlockState (BlockState.rotate)
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -252,9 +254,11 @@ void maybePlaceCobWeb(Ctx& ctx, float probability, int x, int y, int z) {
     }
 }
 
-void fillColumnBetween(Ctx& ctx, Block state, int x, int z, int from, int to) {
-    for (int y = from; y < to; ++y) {
-        ctx.target.set(worldX(ctx.piece, x, z), worldY(ctx.piece, y), worldZ(ctx.piece, x, z), state);
+// MineShaftCorridor.fillColumnBetween: fromY and toY are already world coordinates (the caller walked the world); only
+// x and z are piece-local and need orienting.
+void fillColumnBetween(Ctx& ctx, Block state, int x, int z, int worldFromY, int worldToY) {
+    for (int y = worldFromY; y < worldToY; ++y) {
+        ctx.target.set(worldX(ctx.piece, x, z), y, worldZ(ctx.piece, x, z), state);
     }
 }
 
@@ -492,3 +496,4 @@ void placeMineshaftPiece(const MineshaftPiece& piece, MineshaftType type, const 
 }
 
 }  // namespace falcon::worldgen
+

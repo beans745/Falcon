@@ -919,6 +919,7 @@ void test_cape() {
 void test_player_physics() {
     test_player_input_and_walking();
     test_player_jump_and_fall();
+    test_player_fall_impulse();
     test_player_flying();
     test_player_gliding();
     test_cape();

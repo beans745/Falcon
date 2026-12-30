@@ -5,8 +5,10 @@
 #include "falcon/world/decoration.hpp"
 #include "falcon/world/features.hpp"
 #include "../src/world/features_internal.hpp"
+#include "../src/world/feature_kinds_internal.hpp"
 #include "falcon/worldgen/lod_surface.hpp"
 #include "falcon/worldgen/structure_jigsaw.hpp"
+#include "falcon/worldgen/structure_mineshaft.hpp"
 #include "falcon/worldgen/structure_template.hpp"
 
 // The surface the levels of detail are drawn from (worldgen/lod_surface.hpp), against the chunks the generator really makes: the ground read from whole chunks is the
@@ -74,7 +76,7 @@ void testLodTrees(const GameData& gd, const falcon::BlockRegistry& registry) {
     std::shared_ptr<const OverworldGenerator> gen = OverworldGenerator::create(gd.root, registry, kSeed, error);
     CHECK(gen != nullptr);
     if (!gen) return;
-    const falcon::Decorator decorator(*gen, registry, kSeed);
+    const falcon::Decorator decorator(*gen, registry, kSeed, gd.root);
     std::vector<falcon::worldgen::LodTrees> facts(gen->biomes().size());
     for (std::size_t i = 0; i < facts.size(); ++i) facts[i] = decorator.treeFacts(static_cast<falcon::worldgen::BiomeId>(i));
     const falcon::worldgen::LodSurface lod(gen, facts, {}, kSeed);
@@ -238,6 +240,287 @@ void testFluidPredicates(const GameData& gd, const falcon::BlockRegistry& regist
     CHECK(matches("minecraft:lava", "lava[level=0]"));
     CHECK(matches("minecraft:empty", "stone"));
     CHECK(!matches("minecraft:empty", "water"));
+}
+
+// BlockBlobFeature (forest_rock): the origin walks down until the block below matches can_place_on (failing at minY+3), then
+// three drifting spheres are drawn, each with its own three nextInt(2) draws before the radius and three after the sphere.
+// Every block inside the sphere is overwritten with setBlockAndUpdate, whether replaceable or not.
+void testBlockBlob(const GameData& gd, const falcon::BlockRegistry& registry, const OverworldGenerator& gen) {
+    using namespace falcon::features;
+    using nlohmann::json;
+    std::string error;
+    const auto features = falcon::Features::load(gen, registry, gd.root, error);
+    CHECK(features != nullptr);
+    if (!features) return;
+    const auto& impl = features->impl();
+    ChunkExtras extras;
+    falcon::Chunk chunk;
+    falcon::Features::Nine nine;
+    nine.chunks[falcon::Features::Nine::index(0, 0)] = &chunk;
+    nine.extras[falcon::Features::Nine::index(0, 0)] = &extras;
+    FeatureWorld world(nine, 0, 0, gen, registry, *impl.tags, nullptr);
+    DecorationRandom random(1234);
+    Context context{world, random, gen, registry, *impl.support, *impl.tags, impl};
+    const json config = {
+        {"type", "minecraft:block_blob"},
+        {"state", "minecraft:mossy_cobblestone"},
+        {"can_place_on", {{"type", "minecraft:matching_block_tag"}, {"tag", "minecraft:forest_rock_can_place_on"}}},
+    };
+    const falcon::Block stone = registry.parse("stone").value();
+    const falcon::Block mossy = registry.parse("mossy_cobblestone").value();
+    const falcon::Block bedrock = registry.parse("bedrock").value();
+    const falcon::Block glass = registry.parse("glass").value();
+    const falcon::Block air = falcon::Block::Air;
+
+    // Reference geometry from the 26.4.1 bytecode: the starting ground check and the three drifting spheres with the exact draw order.
+    const auto expectedBlobs = [](int ox, int oy, int oz, DecorationRandom& ref) {
+        DecorationRandom next = ref;
+        std::set<std::array<int, 3>> cells;
+        for (int i = 0; i < 3; ++i) {
+            const int j = next.nextInt(2), k = next.nextInt(2), l = next.nextInt(2);
+            const float f = static_cast<float>((j + k + l) * 0.333f + 0.5f);
+            for (int dx = -j; dx <= j; ++dx) {
+                for (int dy = -k; dy <= k; ++dy) {
+                    for (int dz = -l; dz <= l; ++dz) {
+                        const double d = static_cast<double>(dx * dx + dy * dy + dz * dz);
+                        if (d <= static_cast<double>(f * f)) cells.insert({ox + dx, oy + dy, oz + dz});
+                    }
+                }
+            }
+            ox += -1 + next.nextInt(2);
+            oy += -next.nextInt(2);
+            oz += -1 + next.nextInt(2);
+        }
+        ref = next;
+        return cells;
+    };
+
+    // 1. The origin starts at y 74 over stone at y 70: the blob walks down to 71, places the three spheres over glass and bedrock
+    //    (non-replaceable cells included), and leaves every other cell alone.
+    world.set(10, 70, 10, stone);
+    for (int x = 7; x <= 13; ++x) {
+        for (int y = 68; y <= 78; ++y) {
+            for (int z = 7; z <= 13; ++z) {
+                if (x == 10 && y == 70 && z == 10) continue;
+                world.set(x, y, z, glass);
+            }
+        }
+    }
+    DecorationRandom reference(1234);
+    const std::set<std::array<int, 3>> blob = expectedBlobs(10, 71, 10, reference);
+    for (const auto& c : blob) {
+        if (c[0] == 10 && c[1] == 70 && c[2] == 10) continue;  // (the support block itself: can_place_on reads stone there)
+        world.set(c[0], c[1], c[2], bedrock);
+    }
+    CHECK(placeBlockBlob(context, config, 10, 74, 10));
+    int misses = 0, strays = 0;
+    for (const auto& c : blob) {
+        if (world.get(c[0], c[1], c[2]) != mossy) ++misses;
+    }
+    for (int x = 7; x <= 13; ++x) {
+        for (int y = 68; y <= 78; ++y) {
+            for (int z = 7; z <= 13; ++z) {
+                const std::array<int, 3> c{x, y, z};
+                if (blob.count(c) == 0 && world.get(x, y, z) != glass) ++strays;
+            }
+        }
+    }
+    CHECK(misses == 0);
+    CHECK(strays == 0);
+    CHECK(random.nextInt(100000) == reference.nextInt(100000));
+    CHECK(random.nextLong() == reference.nextLong());
+
+    // 2. The guard is strict: an origin already at minY+3 fails before even reading below or drawing from the random.
+    world.set(5, -62, 5, stone);
+    DecorationRandom fresh(777);
+    DecorationRandom copy(777);
+    random = fresh;
+    CHECK(!placeBlockBlob(context, config, 5, -61, 5));
+    CHECK(world.get(5, -61, 5) == air);
+    CHECK(random.nextInt(100000) == copy.nextInt(100000));
+
+    // 3. At minY+4 with stone at minY+3 the blob starts at minY+4 and writes its origin cell; with no stone anywhere it walks down
+    //    to minY+3 and fails without writing.
+    world.set(6, -61, 6, stone);
+    DecorationRandom nearRef(888);
+    const std::set<std::array<int, 3>> nearBlob = expectedBlobs(6, -60, 6, nearRef);
+    random = DecorationRandom(888);
+    CHECK(placeBlockBlob(context, config, 6, -60, 6));
+    CHECK(world.get(6, -60, 6) == mossy);
+    int nearMisses = 0;
+    for (const auto& c : nearBlob) {
+        if (world.get(c[0], c[1], c[2]) != mossy) ++nearMisses;
+    }
+    CHECK(nearMisses == 0);
+    CHECK(!placeBlockBlob(context, config, 12, -60, 12));
+    CHECK(world.get(12, -60, 12) == air);
+
+    std::printf("  block blob: %zu cells, near-bottom %zu cells\n", blob.size(), nearBlob.size());
+}
+
+// Structure chests carry a loot table to roll (Chunk::pendingLoot): the templates that name one in their block entity NBT
+// (ruined portals, villages, trial chambers, ...) and the pieces that place a chest at a data marker (igloo, shipwreck,
+// ocean ruin, mansion, end city) all leave their containers' tables on the decorated chunk, each naming a real loot table.
+void testStructurePendingLoot(const GameData& gd, const falcon::BlockRegistry& registry) {
+    namespace fs = std::filesystem;
+    constexpr std::int64_t kSeed = 12345;
+    std::string error;
+    const std::shared_ptr<const OverworldGenerator> gen = OverworldGenerator::create(gd.root, registry, kSeed, error);
+    CHECK(gen != nullptr);
+    if (!gen) return;
+    const falcon::Decorator decorator(*gen, registry, kSeed, gd.root);
+    long chunksWithLoot = 0, entries = 0, missing = 0;
+    std::set<std::string> tables;
+    for (const char* name : {"ruined_portal", "desert_pyramid", "village_plains", "village_taiga", "abandoned_camp_taiga", "woodland_mansion", "jungle_pyramid",
+                             "shipwreck_beached", "igloo", "swamp_hut", "pillager_outpost"}) {
+        int ox = 0, oz = 0;
+        if (!decorator.structures()->nearestStructure(name, 0, 0, &ox, &oz)) continue;
+        const int sx = ox >> 4, sz = oz >> 4;
+        for (int dz = -2; dz <= 2; ++dz) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                falcon::worldgen::ChunkExtras extras;
+                const std::shared_ptr<falcon::Chunk> chunk = gen->generate(sx + dx, sz + dz, extras);
+                decorator.build(*chunk, sx + dx, sz + dz);
+                if (chunk->pendingLoot.empty()) continue;
+                ++chunksWithLoot;
+                for (const falcon::PendingLoot& loot : chunk->pendingLoot) {
+                    ++entries;
+                    tables.insert(loot.table);
+                    const fs::path file = gd.root / "data" / "minecraft" / "loot_table" / (loot.table + ".json");
+                    if (!fs::exists(file)) {
+                        ++missing;
+                        std::printf("  pending loot: %s names a table that is not in the data (%s)\n", name, loot.table.c_str());
+                    }
+                }
+            }
+        }
+    }
+    std::printf("  pending loot: %ld chunks, %ld containers, %zu distinct tables, %ld missing tables\n", chunksWithLoot, entries, tables.size(), missing);
+    CHECK(chunksWithLoot > 0);
+    CHECK(entries > 0);
+    CHECK(missing == 0);
+}
+
+// IglooPieces: the laboratory, its ladder shaft, and the igloo top are placed at their template y (the rotation pivots' y
+// is not added to the piece position) and the postProcess snow block never replaces the trapdoor/ladder that lids the shaft.
+// Seed 4099478160489066051's lab igloo at 584,-472 (chunk 36,-30): a 7-deck shaft from the laboratory floor to the trapdoor.
+void testIglooBasement(const GameData& gd, const falcon::BlockRegistry& registry) {
+    constexpr std::int64_t kSeed = 4099478160489066051LL;
+    std::string error;
+    const std::shared_ptr<const OverworldGenerator> gen = OverworldGenerator::create(gd.root, registry, kSeed, error);
+    CHECK(gen != nullptr);
+    if (!gen) return;
+    const falcon::Decorator decorator(*gen, registry, kSeed, gd.root);
+    constexpr int cx = 36, cz = -30;
+    falcon::worldgen::ChunkExtras extras;
+    const std::shared_ptr<falcon::Chunk> chunk = gen->generate(cx, cz, extras);
+    decorator.build(*chunk, cx, cz);
+    const auto atWorld = [&](int x, int y, int z) { return registry.type(chunk->at(x - cx * 16, y, z - cz * 16)).name; };
+    // The ladder shaft column x 579, z -475: ladder all the way from the laboratory (y 42) to the trapdoor (y 64), carpet over it.
+    int ladder = 0;
+    for (int y = 42; y <= 63; ++y) {
+        if (atWorld(579, y, -475) == "ladder") ++ladder;
+    }
+    CHECK(ladder == 22);
+    CHECK(atWorld(579, 64, -475) == "oak_trapdoor");
+    CHECK(atWorld(579, 65, -475) == "white_carpet");
+    // The laboratory room itself is at y 40..44, not six blocks higher (where the old pivot-y shift put it).
+    CHECK(atWorld(579, 40, -475) == "chiseled_stone_bricks");
+    bool chest = false;
+    for (const falcon::PendingLoot& loot : chunk->pendingLoot) {
+        if (loot.table != "chests/igloo_chest") continue;
+        const int lx = loot.x - cx * 16, lz = loot.z - cz * 16;
+        CHECK(lx >= 0 && lx < 16 && lz >= 0 && lz < 16);
+        if (lx < 0 || lx >= 16 || lz < 0 || lz >= 16) continue;
+        chest = true;
+        CHECK(registry.type(chunk->at(lx, loot.y, lz)).name == "chest");
+        CHECK(loot.y + 1 < falcon::kMaxY && registry.isAir(chunk->at(lx, loot.y + 1, lz)));
+    }
+    CHECK(chest);
+    std::printf("  igloo basement: %d ladder blocks to the trapdoor, chest=%d\n", ladder, chest ? 1 : 0);
+}
+
+// A mineshaft corridor's support pillars are in world coordinates: fillColumnBetween receives a world y span from
+// fillPillarDownOrChainUp, not a piece-local one. A 26.4.1 corridor at y0 40 with rock at y 35 gets three logs under the
+// floor (36..38); a corridor at y0 100 with its roof at y 104 hangs a fence and three chains into the corridor. Both used
+// to be shifted up a second time by the piece's y0, leaving the logs and chains hanging in midair far above the corridor.
+void testMineshaftPillars(const falcon::BlockRegistry& registry) {
+    using falcon::Block;
+    using namespace falcon::worldgen;
+    struct TestTarget final : MineshaftTarget {
+        const falcon::BlockRegistry& registry;
+        Block stone, ironChain;
+        std::map<std::array<int, 3>, Block> cells;
+        TestTarget(const falcon::BlockRegistry& r, Block s, Block c) : registry(r), stone(s), ironChain(c) {}
+        [[nodiscard]] Block block(int x, int y, int z) const override {
+            const auto it = cells.find({x, y, z});
+            if (it != cells.end()) return it->second;
+            if (y <= 35 || y == 104) return stone;
+            return Block::Air;
+        }
+        [[nodiscard]] int oceanFloor(int, int) const override { return 250; }
+        [[nodiscard]] bool mineshaftBlocking(int, int, int) const override { return false; }
+        void set(int x, int y, int z, Block state) override { cells[{x, y, z}] = state; }
+    };
+    const Block stone = registry.find("stone").value_or(Block::Air);
+    const Block planks = registry.find("oak_planks").value_or(Block::Air);
+    const Block wood = registry.find("oak_log").value_or(Block::Air);
+    const Block fence = registry.find("oak_fence").value_or(Block::Air);
+    const Block chain = registry.find("iron_chain").value_or(Block::Air);
+    CHECK(stone != Block::Air && planks != Block::Air && wood != Block::Air && fence != Block::Air && chain != Block::Air);
+    if (planks == Block::Air || wood == Block::Air || fence == Block::Air || chain == Block::Air) return;
+
+    TestTarget target(registry, stone, chain);
+    const MineshaftBlocks blocks{planks, wood, fence};
+    const MineshaftBox chunk{-16, -63, -16, 32, 319, 32};
+    auto dice = [] {
+        MineshaftDice d;
+        d.nextInt = [](int bound) { return bound > 0 ? bound - 1 : 0; };
+        d.nextFloat = [] { return 1.0f; };
+        d.nextBoolean = [] { return false; };
+        return d;
+    }();
+
+    MineshaftPiece pillar;
+    pillar.kind = MineshaftPiece::Kind::Corridor;
+    pillar.orientation = 3;  // SOUTH: worldX = x0 + x, worldZ = z0 + z, worldY = y0 + y
+    pillar.direction = 3;
+    pillar.x0 = 0, pillar.y0 = 40, pillar.z0 = 0;
+    pillar.x1 = 2, pillar.y1 = 42, pillar.z1 = 4;
+    pillar.numSections = 1;
+    placeMineshaftPiece(pillar, MineshaftType::Normal, blocks, registry, chunk, target, dice);
+    CHECK(target.block(0, 39, 2) == planks);
+    CHECK(target.block(2, 39, 2) == planks);
+    int logs = 0;
+    for (int y = 36; y <= 38; ++y) {
+        if (target.block(0, y, 2) == wood) ++logs;
+        if (target.block(2, y, 2) == wood) ++logs;
+    }
+    CHECK(logs == 6);
+    CHECK(target.block(0, 76, 2) == Block::Air);
+    CHECK(target.block(2, 78, 2) == Block::Air);
+
+    MineshaftPiece hanging = pillar;
+    hanging.x0 = 10, hanging.x1 = 12;
+    hanging.y0 = 100, hanging.y1 = 102;
+    hanging.z0 = 0, hanging.z1 = 4;
+    hanging.numSections = 1;
+    placeMineshaftPiece(hanging, MineshaftType::Normal, blocks, registry, chunk, target, dice);
+    CHECK(target.block(10, 99, 2) == planks);
+    CHECK(target.block(12, 99, 2) == planks);
+    CHECK(target.block(10, 100, 2) == fence);
+    CHECK(target.block(10, 101, 2) == chain);
+    CHECK(target.block(10, 102, 2) == chain);
+    CHECK(target.block(10, 103, 2) == chain);
+    CHECK(target.block(10, 104, 2) == stone);
+    CHECK(target.block(10, 201, 2) == Block::Air);
+    CHECK(target.block(10, 203, 2) == Block::Air);
+    int misplaced = 0;
+    for (const auto& [pos, state] : target.cells) {
+        if ((state == wood || state == chain) && pos[1] > 110) ++misplaced;
+    }
+    CHECK(misplaced == 0);
+    std::printf("  mineshaft pillars: %d logs under the floor, chains hung at their world heights\n", logs);
 }
 
 // The carvers and the ores: caves cut into the rock and join across chunk borders, lava lies at the bottom of them, and the ores (the game's own ore placed
@@ -575,6 +858,10 @@ int main() {
                     std::printf("  generator created in %.0f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
                     testPrimitives(*gen, *registry);
                     testFluidPredicates(gd, *registry, *gen);
+                    testBlockBlob(gd, *registry, *gen);
+                    testMineshaftPillars(*registry);
+                    testStructurePendingLoot(gd, *registry);
+                    testIglooBasement(gd, *registry);
                     testJungleTrees(gd, *registry);
                     Truth truth;
                     if (!std::filesystem::exists(testDataPath("chunks_seed12345.bin"))) {
@@ -607,3 +894,4 @@ int main() {
     std::printf("%ld checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }
+

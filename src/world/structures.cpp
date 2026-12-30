@@ -512,6 +512,17 @@ void Structures::Placer::clear(int lx, int ly, int lz) const {
     const_cast<Placer*>(this)->edits.push_back({static_cast<std::uint8_t>(x), static_cast<std::uint8_t>(z), static_cast<std::int16_t>(ly), Block::Air, true});
 }
 
+void Structures::Placer::lootAt(int lx, int ly, int lz, const std::string& table, std::int64_t seed, bool hasSeed) const {
+    lootAtWorld(ox + lx, ly, oz + lz, table, seed, hasSeed);
+}
+
+void Structures::Placer::lootAtWorld(int x, int y, int z, const std::string& table, std::int64_t seed, bool hasSeed) const {
+    if (table.empty() || y < kMinY || y >= kMaxY) return;
+    const int cx = x - chunkX * 16, cz = z - chunkZ * 16;
+    if (cx < 0 || cx > 15 || cz < 0 || cz > 15) return;
+    const_cast<Placer*>(this)->loot.push_back(PendingLoot{x, y, z, table, seed, hasSeed});
+}
+
 void Structures::Placer::box(int x0, int y0, int z0, int x1, int y1, int z1, Block block) const {
     for (int y = std::min(y0, y1); y <= std::max(y0, y1); ++y) {
         for (int z = std::min(z0, z1); z <= std::max(z0, z1); ++z) {
@@ -589,7 +600,10 @@ bool Structures::dataJigsaw(Placer& at, const std::string& name) const {
         const auto id = generator_.biomeAt(layout->stubX, layout->stubY, layout->stubZ);
         if (id >= found->allowed.size() || !found->allowed[id]) return false;
     }
-    for (const worldgen::PlacedStructureBlock& block : layout->blocks) at.put(block.x - at.ox, block.y, block.z - at.oz, block.state);
+    for (const worldgen::PlacedStructureBlock& block : layout->blocks) {
+        at.put(block.x - at.ox, block.y, block.z - at.oz, block.state);
+        if (!block.lootTable.empty()) at.lootAtWorld(block.x, block.y, block.z, block.lootTable, block.lootSeed, block.hasLootSeed);
+    }
     if (std::getenv("FALCON_STRUCTURE_LOG") != nullptr) {
         falcon::log::line("[structure] %s layout: %zu pieces, %zu blocks, %zu junctions (start chunk %d %d)\n", name.c_str(), layout->pieces.size(),
                           layout->blocks.size(), layout->junctions.size(), at.ox >> 4, at.oz >> 4);
@@ -799,11 +813,12 @@ void Structures::decorateImpl(Chunk& chunk, int chunkX, int chunkZ, bool lod) co
                         const auto id = generator_.biomeAt(ox, generator_.surfaceHeightAt(ox, oz), oz);
                         if (id >= kind.allowed.size() || !kind.allowed[id]) return false;
                     }
-                    Placer at{*this, chunk, chunkX, chunkZ, ox, oy, oz, {}, mix64(static_cast<std::uint64_t>(seed_) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(ox)) << 32) ^
-                                                                                static_cast<std::uint64_t>(static_cast<std::uint32_t>(oz)))};
+                    Placer at{*this, chunk, chunkX, chunkZ, ox, oy, oz, {}, {}, mix64(static_cast<std::uint64_t>(seed_) ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(ox)) << 32) ^
+                                                                                    static_cast<std::uint64_t>(static_cast<std::uint32_t>(oz)))};
                     kind.build(*this, kind, at);
                     if (at.edits.empty()) return false;  // (a building that found the site unfitting writes nothing)
                     at.apply();
+                    if (!lod) chunk.pendingLoot.insert(chunk.pendingLoot.end(), at.loot.begin(), at.loot.end());
                     if (std::getenv("FALCON_STRUCTURE_LOG") != nullptr) falcon::log::line("[structure] %s at %d %d %d\n", kind.name.c_str(), ox, oy, oz);
                     return true;
                 };

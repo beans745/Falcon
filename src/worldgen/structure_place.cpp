@@ -275,7 +275,12 @@ PlacementStats placeTemplate(const StructureTemplate& templ, const TemplateProce
         // StructurePlaceSettings' processors run on the template's own state; the world state written is the mirrored and
         // turned one (Mirror then Rotation, as the game orders them).
         if (mirror != 0) state = mirrorBlockState(registry, state);
-        target.set(x, y, z, rotateBlockState(registry, state, quarter));
+        const Block placedState = rotateBlockState(registry, state, quarter);
+        target.set(x, y, z, placedState);
+        // A block entity's NBT travels with the block it was written on; a jigsaw connector's NBT belongs to the connector.
+        if (block.hasNbt && target.setBlockEntity && paletteText.rfind("minecraft:jigsaw", 0) != 0 && !registry.isAir(placedState)) {
+            target.setBlockEntity(x, y, z, block.nbt);
+        }
         ++stats.placed;
         if (stats.maxX < stats.minX) {
             stats.minX = stats.maxX = x;

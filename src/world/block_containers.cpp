@@ -134,7 +134,7 @@ NbtTag BlockStorages::toNbt() const {
             s.put("slot", integer(i));
             slots.push_back(std::move(s));
         }
-        if (slots.empty() && !isFurnaceKind(storage->kind) &&  // (an empty chest is the same as none)
+        if (slots.empty() && storage->lootTable.empty() && !isFurnaceKind(storage->kind) &&  // (an empty chest is the same as none)
             !(storage->kind == StorageKind::BrewingStand && (storage->brewing.fuel > 0 || storage->brewing.brewTime > 0)) &&
             !(storage->kind == StorageKind::Beacon && (storage->beacon.level > 0 || !storage->beacon.primary.empty())) &&
             !(storage->kind == StorageKind::Lectern && storage->lectern.page > 0) &&
@@ -147,6 +147,11 @@ NbtTag BlockStorages::toNbt() const {
         NbtTag t = NbtTag::compound();
         t.put("x", integer(pos[0])).put("y", integer(pos[1])).put("z", integer(pos[2])).put("kind", integer(static_cast<int>(storage->kind)));
         t.put("items", NbtTag::ofList(std::move(slots)));
+        if (!storage->lootTable.empty()) {
+            t.put("lootTable", NbtTag::ofString(storage->lootTable));
+            t.put("lootSeed", NbtTag::ofInteger(NbtTag::Type::Long, storage->lootSeed));
+            t.put("lootRolled", NbtTag::ofBool(storage->lootRolled));
+        }
         if (storage->kind == StorageKind::ModContainer) t.put("slots", integer(storage->items.size()));  // (the block's own count: the kind cannot say it)
         if (isFurnaceKind(storage->kind)) {
             const FurnaceState& f = storage->furnace;
@@ -202,6 +207,9 @@ void BlockStorages::fromNbt(const NbtTag& list) {
                 if (!stack.isEmpty() && slot >= 0 && slot < storage.items.size()) storage.items.item(slot) = std::move(stack);
             }
         }
+        storage.lootTable = t.getString("lootTable");
+        storage.lootSeed = t.getInt("lootSeed", 0);
+        storage.lootRolled = t.getBool("lootRolled", false);
         if (isFurnaceKind(kind)) {
             FurnaceState& f = storage.furnace;
             f.litTimeRemaining = static_cast<int>(t.getInt("lit"));
@@ -246,6 +254,47 @@ void BlockStorages::fromNbt(const NbtTag& list) {
             s.spawnRange = std::max(1, static_cast<int>(t.getInt("spawnRange", 4)));
             s.requiredPlayerRange = std::max(1, static_cast<int>(t.getInt("playerRange", 16)));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Loot into a container
+
+void fillLootContainer(SimpleContainer& items, std::vector<ItemStack> rolled, std::mt19937& random) {
+    const auto between = [&random](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(random); };
+    std::vector<int> freeSlots;
+    for (int i = 0; i < items.size(); ++i) {
+        if (items.item(i).isEmpty()) freeSlots.push_back(i);
+    }
+    for (std::size_t i = freeSlots.size(); i > 1; --i) std::swap(freeSlots[i - 1], freeSlots[static_cast<std::size_t>(between(0, static_cast<int>(i) - 1))]);
+    // LootTable.shuffleAndSplitItems: stacks of more than one go into a split list; while there are more free slots than the
+    // rolled stacks can fill, one split stack is drawn and split in two (each half returning to the split list with an odd
+    // chance when it is still more than one item), then the stacks that remain are shuffled into the slots.
+    std::vector<ItemStack> splitList;
+    std::vector<ItemStack> kept;
+    for (ItemStack& stack : rolled) {
+        if (stack.isEmpty()) continue;
+        if (stack.count > 1) splitList.push_back(std::move(stack));
+        else kept.push_back(std::move(stack));
+    }
+    while (static_cast<int>(freeSlots.size()) - static_cast<int>(kept.size()) - static_cast<int>(splitList.size()) > 0 && !splitList.empty()) {
+        const std::size_t pick = static_cast<std::size_t>(between(0, static_cast<int>(splitList.size()) - 1));
+        ItemStack stack = splitList[pick];
+        splitList.erase(splitList.begin() + static_cast<std::ptrdiff_t>(pick));
+        const int k = between(1, std::max(1, stack.count / 2));
+        ItemStack split = stack.split(k);
+        if (stack.count > 1 && (random() & 1u) != 0) splitList.push_back(std::move(stack));
+        else kept.push_back(std::move(stack));
+        if (split.count > 1 && (random() & 1u) != 0) splitList.push_back(std::move(split));
+        else kept.push_back(std::move(split));
+    }
+    kept.insert(kept.end(), splitList.begin(), splitList.end());
+    for (std::size_t i = kept.size(); i > 1; --i) std::swap(kept[i - 1], kept[static_cast<std::size_t>(between(0, static_cast<int>(i) - 1))]);
+    for (const ItemStack& stack : kept) {
+        if (freeSlots.empty()) return;
+        const int slot = freeSlots.back();
+        freeSlots.pop_back();
+        items.item(slot) = stack;
     }
 }
 

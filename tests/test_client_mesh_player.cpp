@@ -106,6 +106,40 @@ void test_mesher() {
     withWall.sections[static_cast<std::size_t>(falcon::SectionNeighborhood::slot(-1, 0, 0))] = wall.build();  // solid next door on -X
     CHECK(falcon::quadCount(mesh(withWall).opaque.size()) == 5);                                              // the -X face is hidden
 
+    // Snow layers: the shared side between two adjacent layers lies inside the two shapes and is not drawn
+    // (Block.shouldRenderFace's occlusion). Every snow block of a snowfield used to carry four hidden side quads: a grid of
+    // thin white strips when the camera clips under the snow, and wasted quads in every snowy chunk.
+    {
+        const falcon::BlockRegistry& registry = falcon::blockRegistry();
+        const Block snow1 = *registry.parse("snow[layers=1]");
+        const Block snow2 = *registry.parse("snow[layers=2]");
+        const auto snowQuads = [&](const falcon::SectionMesh& m, Block which) {
+            int n = 0;
+            for (std::size_t q = 0; q + 3 < m.opaque.size(); q += 4) {
+                if (m.opaque[q].layer == static_cast<int>(falcon::stateId(which))) ++n;
+            }
+            return n;
+        };
+        falcon::SectionBuilder patch;
+        patch.fillLayers(0, 1, cb.grassBlock);
+        for (int z = 4; z < 7; ++z) {
+            for (int x = 4; x < 7; ++x) patch.set(x, 1, z, snow1);
+        }
+        const auto snowy = mesh(around(patch.build()));
+        // 9 tops + 12 sides round the 3 by 3 patch; the 24 sides shared between its layers are gone (45 before).
+        CHECK(snowQuads(snowy, snow1) == 9 + 12);
+
+        // A one-layer snow beside a two-layer one: the short block's side toward the tall one is hidden, the tall block's
+        // side toward the short one shows (the short one does not cover it).
+        falcon::SectionBuilder step;
+        step.fillLayers(0, 1, cb.grassBlock);
+        step.set(2, 1, 2, snow1);
+        step.set(3, 1, 2, snow2);
+        const auto stepped = mesh(around(step.build()));
+        CHECK(snowQuads(stepped, snow1) == 1 + 3);
+        CHECK(snowQuads(stepped, snow2) == 1 + 4);
+    }
+
     // Leave opposite corners open on each side to exercise both ends of each mask and the gap between them.
     {
         const auto solid = wall.build();
@@ -609,6 +643,178 @@ void test_player_jump_and_fall() {
         while (!r.p.onGround) r.tick();
         CHECK(r.p.takeFallDamage() == 0);
     }
+}
+
+// LivingEntity's post-impulse fall context (setIgnoreFallDamageFromCurrentImpulse / causeFallDamage / tick) and MaceItem's
+// calculateImpactPosition, with the block fallOn rules (Block.fallOn, HayBlock, SlimeBlock, PowderSnowBlock).
+void test_player_fall_impulse() {
+    const auto previousRegistry = falcon::currentBlockRegistry();
+    const auto registry = falcon::BlockRegistry::extended(*falcon::BlockRegistry::makeMinimal(),
+                                                           {{"hay_block"}, {"honey_block"}, {"slime_block"}});
+    falcon::installBlockRegistry(registry);
+    const falcon::Block dirt = *registry->find("dirt");
+    const falcon::Block hay = *registry->find("hay_block");
+    const falcon::Block slime = *registry->find("slime_block");
+    const falcon::Block powderSnow = *registry->find("powder_snow");
+    falcon::installCollisionShapes(falcon::CollisionShapes::makeFromBoxes(
+        *registry, {{dirt, {falcon::Aabb{0.0, 0.0, 0.0, 1.0, 1.0, 1.0}}, 0.0f, 0.5f}}));
+
+    // MaceItem.calculateImpactPosition: with an impact position at or below the feet it keeps that position, otherwise the feet
+    // (the lower of the two; a tie keeps the existing position, x and z included).
+    {
+        falcon::Player p;
+        p.setPosition(0.5, 10.0, 0.5);
+        auto pos = p.smashImpactPosition();
+        CHECK(pos[0] == 0.5 && pos[1] == 10.0 && pos[2] == 0.5);
+        p.setIgnoreFallDamageFromCurrentImpulse(true, 2.0, 5.0, 3.0);
+        pos = p.smashImpactPosition();
+        CHECK(pos[0] == 2.0 && pos[1] == 5.0 && pos[2] == 3.0);
+        p.setIgnoreFallDamageFromCurrentImpulse(true, 4.0, 12.0, 6.0);
+        pos = p.smashImpactPosition();
+        CHECK(pos[0] == 0.5 && pos[1] == 10.0 && pos[2] == 0.5);
+        p.setIgnoreFallDamageFromCurrentImpulse(true, 4.0, 10.0, 6.0);
+        pos = p.smashImpactPosition();
+        CHECK(pos[0] == 4.0 && pos[1] == 10.0 && pos[2] == 6.0);
+        // setIgnoreFallDamageFromCurrentImpulse(false, ...) clears only the grace time, not the impact position.
+        p.setIgnoreFallDamageFromCurrentImpulse(false, 0.0, 0.0, 0.0);
+        CHECK(p.isIgnoringFallDamageFromCurrentImpulse() && !p.isInPostImpulseGraceTime());
+    }
+
+    // The impact anchor caps the fall distance at anchor.y - feet.y: falling 20 blocks onto stone with the anchor 10 above the
+    // floor deals floor(10 + 1e-6 - 3) = 7, not 17, and the damage clears the impulse context.
+    {
+        falcon::Level level = makeFloorLevel();
+        PhysicsRun r(level, 0.5, -60.0 + 20.0, 0.5);
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -60.0 + 10.0, 0.5);
+        CHECK(r.p.isIgnoringFallDamageFromCurrentImpulse() && r.p.isInPostImpulseGraceTime());
+        while (!r.p.onGround) r.tick();
+        CHECK(r.p.takeFallDamage() == 7);
+        CHECK(!r.p.isIgnoringFallDamageFromCurrentImpulse() && !r.p.isInPostImpulseGraceTime());
+        CHECK(r.p.fallDistance == 0.0);
+    }
+
+    // Block.fallOn runs before the cap: the block's reduction (bed-like 0.5) scales the fall distance first (19 * 0.5 = 9.5), and
+    // only then is the result capped by the anchor (13). Capping first would give min(19, 13) * 0.5 = 6.5, damage 3 instead of 6.
+    {
+        falcon::Level level = makeFloorLevel();
+        level.setBlock(0, -61, 0, dirt);
+        PhysicsRun r(level, 0.5, -60.0 + 19.0, 0.5);
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -60.0 + 13.0, 0.5);
+        while (!r.p.onGround) r.tick();
+        CHECK(r.p.takeFallDamage() == 6);
+        level.setBlock(0, -61, 0, falcon::commonBlocks().stone);
+    }
+
+    // HayBlock.fallOn passes the full fall distance with multiplier 0.2; the multiplier survives the cap:
+    // floor((10 + 1e-6 - 3) * 0.2) = 1, not 7.
+    {
+        falcon::Level level = makeFloorLevel();
+        level.setBlock(0, -61, 0, hay);
+        PhysicsRun r(level, 0.5, -60.0 + 20.0, 0.5);
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -60.0 + 10.0, 0.5);
+        while (!r.p.onGround) r.tick();
+        CHECK(r.p.takeFallDamage() == 1);
+        level.setBlock(0, -61, 0, falcon::commonBlocks().stone);
+    }
+
+    // SlimeBlock.fallOn returns early while the entity suppresses bounces (sneaking): no fall damage at all; sneaking
+    // on slime is not just a zero multiplier.
+    {
+        falcon::Level level = makeFloorLevel();
+        level.setBlock(0, -61, 0, slime);
+        PhysicsRun r(level, 0.5, -60.0 + 20.0, 0.5);
+        falcon::PlayerInput sneak;
+        sneak.shift = true;
+        int guard = 0;
+        while (!r.p.onGround && guard++ < 300) r.tick(sneak);
+        CHECK(r.p.onGround && r.p.takeFallDamage() == 0);
+        level.setBlock(0, -61, 0, falcon::commonBlocks().stone);
+    }
+
+    // A cap of zero or less (anchor at or below the landing feet) deals no damage and resets the context at once.
+    {
+        falcon::Level level = makeFloorLevel();
+        PhysicsRun r(level, 0.5, -50.0, 0.5);
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -60.0, 0.5);
+        while (!r.p.onGround) r.tick();
+        CHECK(r.p.takeFallDamage() == 0);
+        CHECK(!r.p.isIgnoringFallDamageFromCurrentImpulse() && !r.p.isInPostImpulseGraceTime());
+    }
+
+    // A small positive cap below the safe distance deals no damage and leaves the context while the grace time runs.
+    {
+        falcon::Level level = makeFloorLevel();
+        PhysicsRun r(level, 0.5, -50.0, 0.5);
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -59.0, 0.5);  // cap 1 block
+        while (!r.p.onGround) r.tick();
+        CHECK(r.p.takeFallDamage() == 0);
+        CHECK(r.p.isIgnoringFallDamageFromCurrentImpulse() && r.p.isInPostImpulseGraceTime());
+    }
+
+    // The grace time (40 ticks) counts down at the end of every tick; the context itself stays until tryReset sees a zero grace.
+    {
+        falcon::Level level = makeFloorLevel();
+        PhysicsRun r(level, 0.5, 300.0, 0.5);
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, 300.0, 0.5);
+        bool graceDuring = true;
+        for (int i = 0; i < 39; ++i) {
+            r.tick();
+            graceDuring = graceDuring && r.p.isInPostImpulseGraceTime();
+        }
+        CHECK(graceDuring && r.p.isIgnoringFallDamageFromCurrentImpulse());
+        r.tick();
+        CHECK(!r.p.isInPostImpulseGraceTime() && r.p.isIgnoringFallDamageFromCurrentImpulse());
+    }
+
+    // After the grace time ends, a landing with a positive capped distance calls tryResetCurrentImpulseContext and, since the grace
+    // is zero, clears the context even though the capped fall (3 blocks) deals no damage. A short fall keeps it.
+    {
+        falcon::Level level = makeFloorLevel();
+        PhysicsRun longFall(level, 0.5, 70.0, 0.5);  // 130 blocks: lands well after 40 ticks
+        longFall.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -57.0, 0.5);
+        int ticks = 0;
+        while (!longFall.p.onGround && ticks < 400) {
+            longFall.tick();
+            ++ticks;
+        }
+        CHECK(ticks > 40 && longFall.p.onGround);
+        CHECK(!longFall.p.isInPostImpulseGraceTime());
+        CHECK(longFall.p.takeFallDamage() == 0 && longFall.p.fallDistance == 0.0);
+        CHECK(!longFall.p.isIgnoringFallDamageFromCurrentImpulse());
+
+        PhysicsRun shortFall(level, 0.5, -50.0, 0.5);  // 10 blocks: lands within the grace time
+        shortFall.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -57.0, 0.5);
+        while (!shortFall.p.onGround) shortFall.tick();
+        CHECK(shortFall.p.takeFallDamage() == 0 && shortFall.p.fallDistance == 0.0);
+        CHECK(shortFall.p.isIgnoringFallDamageFromCurrentImpulse() && shortFall.p.isInPostImpulseGraceTime());
+    }
+
+    // A landing with no fall distance (already on the ground) never calls causeFallDamage, so the context survives.
+    {
+        falcon::Level level = makeFloorLevel();
+        PhysicsRun r(level);
+        r.settle();
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -55.0, 0.5);
+        r.tick();
+        CHECK(r.p.onGround && r.p.fallDistance == 0.0 && r.p.isIgnoringFallDamageFromCurrentImpulse());
+    }
+
+    // PowderSnowBlock's makeStuckInBlock (Player's override): once the grace time is zero, being inside powder snow clears the
+    // impulse context through tryResetCurrentImpulseContext.
+    {
+        falcon::Level level = makeFloorLevel();
+        PhysicsRun r(level);
+        r.settle();
+        r.p.setIgnoreFallDamageFromCurrentImpulse(true, 0.5, -55.0, 0.5);
+        r.ticks(40);
+        CHECK(!r.p.isInPostImpulseGraceTime() && r.p.isIgnoringFallDamageFromCurrentImpulse());
+        level.setBlock(0, -60, 0, powderSnow);
+        r.tick();
+        CHECK(!r.p.isIgnoringFallDamageFromCurrentImpulse());
+    }
+
+    falcon::installCollisionShapes(nullptr);
+    if (previousRegistry) falcon::installBlockRegistry(previousRegistry);
 }
 
 void test_player_flying() {

@@ -1,8 +1,12 @@
 #include "test_logic.hpp"
 
 #include "falcon/game/effect_rules.hpp"
+#include "falcon/world/block_registry.hpp"
+#include "falcon/world/chunk.hpp"
+#include "falcon/world/player.hpp"
 
 #include <cmath>
+#include <memory>
 
 // The numbers the status effects work with (game/effect_rules.hpp): the attack damage of strength, the dig speed of haste and mining fatigue, the extra hearts
 // of health boost, the fall under slow falling and levitation, and the luck the loot tables roll with. No world and no graphics card: each one is the game's
@@ -56,4 +60,51 @@ void testEffectRules() {
     LCHECK(lootEntryWeight(1, 5, 0.0f) == 1);
     LCHECK(lootEntryWeight(0, 1, 0.5f) == 0);     // (it floors: half a point of weight is no weight)
     LCHECK(lootEntryWeight(0, 4, 1.0f) == 4);     // (an entry of weight 0 with quality is only ever picked with luck)
+}
+
+// LivingEntity.onClimbable (Player.onClimbable) outside the tick: the block the player's feet are in, and the open trapdoor over a ladder it faces.
+void testPlayerClimbable() {
+    using namespace falcon;
+    const auto registry = BlockRegistry::makeMinimal();
+    installBlockRegistry(registry);
+    const auto ladder = registry->find("ladder");
+    const auto trapdoor = registry->find("oak_trapdoor");
+    LCHECK(ladder.has_value() && trapdoor.has_value());
+    if (!ladder || !trapdoor) return;
+    Level level;
+    auto chunk = std::make_shared<Chunk>();
+    for (int s = 0; s < kSectionCount; ++s) chunk->sections[static_cast<std::size_t>(s)] = uniformSection(Block::Air);
+    level.putChunk({0, 0}, chunk);
+    const Block ladderNorth = registry->with(*ladder, "facing", "north");
+    const Block ladderSouth = registry->with(*ladder, "facing", "south");
+    const auto trap = [&](const char* facing, const char* open) {
+        return registry->with(registry->with(*trapdoor, "facing", facing), "open", open);
+    };
+    LCHECK(level.setBlock(8, 10, 8, ladderNorth));
+    LCHECK(level.setBlock(8, 11, 8, trap("north", "true")));
+    Player p;
+    p.x = 8.5;
+    p.y = 10.2;
+    p.z = 8.5;
+    LCHECK(p.isClimbableAt(level));  // inside a ladder block
+    p.spectator = true;
+    LCHECK(!p.isClimbableAt(level));  // a spectator does not climb
+    p.spectator = false;
+    p.flying = true;
+    LCHECK(!p.isClimbableAt(level));  // creative flight does not climb
+    p.flying = false;
+    p.y = 11.2;  // inside an open trapdoor above the ladder, facing the same way
+    LCHECK(p.isClimbableAt(level));
+    LCHECK(level.setBlock(8, 11, 8, trap("south", "true")));
+    LCHECK(!p.isClimbableAt(level));  // facing the other way is not climbable
+    LCHECK(level.setBlock(8, 11, 8, trap("north", "false")));
+    LCHECK(!p.isClimbableAt(level));  // nor is a closed trapdoor
+    LCHECK(level.setBlock(8, 11, 8, trap("north", "true")));
+    LCHECK(level.setBlock(8, 10, 8, ladderSouth));
+    LCHECK(!p.isClimbableAt(level));  // the ladder underneath must face the same way too
+    p.x = 9.5;  // an open trapdoor with no ladder below it
+    LCHECK(!p.isClimbableAt(level));
+    p.x = 8.5;
+    p.y = 12.2;  // air above the trapdoor
+    LCHECK(!p.isClimbableAt(level));
 }

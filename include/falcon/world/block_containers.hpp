@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <random>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -123,7 +124,17 @@ struct BlockStorage {
     CampfireState campfire;
     int lastShelfSlot = -1;  // ChiseledBookShelfBlockEntity.lastInteractedSlot, which a comparator reads
     std::string sherds;      // DecoratedPotBlockEntity's PotDecorations, as the item's pot_decorations component writes them
+    // RandomizableContainerBlockEntity: the loot table the container still has to roll (a path under data/minecraft/loot_table,
+    // "chests/ruined_portal"), the seed it was pinned to, and whether it has been rolled (its table is cleared then). An
+    // unrolled container's items are empty; the first look inside (or any hopper, comparator, ...) rolls them.
+    std::string lootTable;
+    std::int64_t lootSeed = 0;
+    bool lootRolled = false;
 };
+
+// LootTable.fill's container half: getAvailableSlots + shuffleAndSplitItems then one stack per slot. `rolled` is what the
+// table gave; `random` is the roll's own stream (the same one the table drew from).
+void fillLootContainer(SimpleContainer& items, std::vector<ItemStack> rolled, std::mt19937& random);
 
 // Every such block that has been used or filled, by position. Saved with the world.
 class BlockStorages {

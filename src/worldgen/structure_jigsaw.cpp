@@ -556,7 +556,18 @@ JigsawResult buildJigsaw(const JigsawSpec& spec, const std::string& dataRoot, co
                 }
             }
             if (state == Block::Air) continue;
-            result.blocks.push_back(PlacedStructureBlock{wx, wy, wz, state});
+            PlacedStructureBlock placed{wx, wy, wz, state};
+            // A container's block entity NBT names the loot table to roll: keep the path (and pinned seed) for the chunk.
+            if (block.hasNbt && stateText.rfind("minecraft:jigsaw", 0) != 0) {
+                std::string table = block.nbt.getString("LootTable");
+                if (!table.empty()) {
+                    if (table.rfind("minecraft:", 0) == 0) table.erase(0, 10);
+                    placed.lootTable = std::move(table);
+                    placed.lootSeed = block.nbt.getInt("LootTableSeed", 0);
+                    placed.hasLootSeed = placed.lootSeed != 0;
+                }
+            }
+            result.blocks.push_back(std::move(placed));
         }
     }
     return result;

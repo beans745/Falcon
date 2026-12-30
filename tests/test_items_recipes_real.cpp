@@ -185,7 +185,8 @@ void test_item_registry_and_recipes_real(const std::filesystem::path& dataDir) {
             const ItemType& b = again->items()[i];
             if (a.name != b.name || a.maxStack != b.maxStack || a.maxDamage != b.maxDamage || a.translationKey != b.translationKey || a.itemModel != b.itemModel ||
                 a.rarity != b.rarity || a.food.has_value() != b.food.has_value() || a.toolRules.size() != b.toolRules.size() || a.armor != b.armor ||
-                a.equipSlot != b.equipSlot || a.fuelBurnTicks != b.fuelBurnTicks || a.blockIndex != b.blockIndex || a.attackDamageBonus != b.attackDamageBonus) {
+                a.equipSlot != b.equipSlot || a.fuelBurnTicks != b.fuelBurnTicks || a.blockIndex != b.blockIndex || a.attackDamageBonus != b.attackDamageBonus ||
+                a.weapon != b.weapon || a.weaponDamagePerAttack != b.weaponDamagePerAttack) {
                 same = false;
             }
         }
@@ -201,6 +202,13 @@ void test_item_registry_and_recipes_real(const std::filesystem::path& dataDir) {
     CHECK(get("diamond_pickaxe").toolRules.size() == 2 && get("diamond_pickaxe").toolRules[1].blocks == "#minecraft:mineable/pickaxe" &&
           get("diamond_pickaxe").toolRules[1].hasSpeed && std::abs(get("diamond_pickaxe").toolRules[1].speed - 8.0f) < 1e-5f);
     CHECK(get("diamond_sword").toolDamagePerBlock == 2 && get("diamond_sword").maxDamage == 1561);
+    // The "weapon" component: what wears on a hit and by how much (ItemStack.postHurtEnemy), and what awards the use stat.
+    CHECK(get("iron_sword").weapon && get("iron_sword").weaponDamagePerAttack == 1);
+    CHECK(get("mace").weapon && get("mace").weaponDamagePerAttack == 1);
+    CHECK(get("trident").weapon && get("trident").weaponDamagePerAttack == 1);
+    CHECK(get("iron_axe").weapon && get("iron_axe").weaponDamagePerAttack == 2);
+    CHECK(get("iron_pickaxe").weapon && get("iron_pickaxe").weaponDamagePerAttack == 2);
+    CHECK(!get("shears").weapon && !get("stick").weapon && !get("bow").weapon && !get("shield").weapon);
     CHECK(get("apple").food && get("apple").food->nutrition == 4 && std::abs(get("apple").food->saturation - 2.4f) < 1e-5f && !get("apple").food->canAlwaysEat);
     CHECK(get("golden_apple").food && get("golden_apple").food->canAlwaysEat && get("stone").food == std::nullopt);
     CHECK(std::abs(get("iron_chestplate").armor - 6.0f) < 1e-5f && get("iron_chestplate").armorSlot == EquipSlot::Chest &&
@@ -222,6 +230,19 @@ void test_item_registry_and_recipes_real(const std::filesystem::path& dataDir) {
 
     installBlockRegistry(blocks);
     installItemRegistry(items);
+
+    // The item tags the game's data carries: #minecraft:swords is what Player.isSweepAttack tests the held weapon against, and it
+    // resolves through nested tags just as the game's HolderSet does.
+    {
+        std::string tagsError;
+        const ItemTags tags = ItemTags::load(dataDir, *items, tagsError);
+        CHECK(tagsError.empty());
+        const std::vector<std::uint16_t>& swords = tags.items("minecraft:swords");
+        CHECK(tags.contains("minecraft:swords"));
+        CHECK(std::binary_search(swords.begin(), swords.end(), itemId(items->find("diamond_sword").value())));
+        CHECK(std::binary_search(swords.begin(), swords.end(), itemId(items->find("wooden_sword").value())));
+        CHECK(!std::binary_search(swords.begin(), swords.end(), itemId(items->find("iron_axe").value())));
+    }
 
     // The anvil's data: what repairs what (the items' repairable component and the item tags it names) and what a merge costs (each
     // enchantment's anvil_cost).

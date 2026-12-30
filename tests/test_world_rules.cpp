@@ -4,6 +4,7 @@
 #include "falcon/game/command_tree.hpp"
 #include "falcon/game/mining.hpp"
 #include "falcon/world/block_behaviours.hpp"
+#include "falcon/world/block_containers.hpp"
 #include "falcon/world/block_physics.hpp"
 #include "falcon/world/block_registry.hpp"
 #include "falcon/world/block_support.hpp"
@@ -11,6 +12,7 @@
 #include "falcon/world/enchantments.hpp"
 #include "falcon/world/item_registry.hpp"
 #include "falcon/world/loot.hpp"
+#include "falcon/world/melee.hpp"
 #include "falcon/world/minecart.hpp"
 #include "falcon/world/redstone.hpp"
 #include "falcon/worldgen/java_random.hpp"
@@ -275,6 +277,195 @@ void test_block_physics_real(const std::filesystem::path& dataDir, const BlockRe
     host.setBlock(12, 61, 12, air);
     const BlockPhysics::Reader at = [&](int x, int y, int z) { return level.block(x, y, z); };
     CHECK(physics.afterNeighborChange(level.block(12, 62, 12), 12, 62, 12, at) == air);
+}
+
+// Wind burst's explosion (ServerExplosion with block_interaction trigger and the wind-charge immune set): no block is broken, no drop or fire is
+// made, nothing is hurt, nearby bodies are thrown with the enchantment's knockback multiplier (a flying player is not), and rays reach trigger
+// blocks through ordinary blocks but stop at barrier and bedrock.
+void test_wind_burst_physics_real(const std::filesystem::path& dataDir, const BlockRegistry& blocks) {
+    std::string error;
+    const auto behaviours = BlockBehaviours::loadFromGameData(dataDir, blocks, error);
+    CHECK(behaviours != nullptr);
+    if (!behaviours) return;
+    Level level;
+    level.putChunk({0, 0}, std::make_shared<Chunk>());
+    const Block stone = blocks.find("stone").value(), air = Block::Air;
+    const Block dirt = blocks.find("dirt").value(), barrier = blocks.find("barrier").value();
+    for (int x = 0; x < 16; ++x) {
+        for (int z = 0; z < 16; ++z) level.setBlock(x, 60, z, stone);
+    }
+    const auto b = [&](const char* text) {
+        const auto s = blocks.parse(text);
+        CHECK(s.has_value());
+        return s.value_or(Block::Air);
+    };
+    const auto get = [&](int x, int y, int z, const char* property) { return std::string(blocks.get(level.block(x, y, z), property)); };
+
+    Redstone* rself = nullptr;
+    Redstone::Host rhost;
+    rhost.setBlock = [&](int x, int y, int z, Block block) {
+        if (!level.setBlock(x, y, z, block)) return false;
+        rself->blockChanged(x, y, z);
+        return true;
+    };
+    rhost.sound = [&](const std::string&, float, float, double, double, double) {};
+    Redstone redstone(level, rhost, 21);
+    rself = &redstone;
+
+    ItemEntities items;
+    int hurtPlayer = 0, hurtEntities = 0, pushPlayers = 0, pushEntities = 0, explosions = 0, drops = 0;
+    BlockPhysics* self = nullptr;
+    BlockPhysics::Host host;
+    host.setBlock = [&](int x, int y, int z, Block block) {
+        if (!level.setBlock(x, y, z, block)) return false;
+        self->blockPlaced(x, y, z);
+        return true;
+    };
+    host.sound = [&](const std::string&, float, float, double, double, double) {};
+    host.drops = [&](Block) {
+        ++drops;
+        return std::vector<ItemStack>{};
+    };
+    host.triggerBlock = [&](int x, int y, int z) { redstone.windCharge(x, y, z); };
+    Aabb playerBox{9.2, 61.0, 8.0, 9.8, 62.8, 8.6};
+    bool flying = false;
+    host.player = [&] {
+        PhysicsPlayer p{playerBox, 62.6, true};
+        p.flying = flying;
+        return p;
+    };
+    double px = 0.0, py = 0.0, pz = 0.0, ex = 0.0, ey = 0.0, ez = 0.0;
+    host.hurtPlayer = [&](float) { ++hurtPlayer; };
+    host.hurtEntity = [&](int, float, double, double, double) { ++hurtEntities; };
+    host.pushPlayer = [&](double x, double y, double z) { ++pushPlayers; px += x; py += y; pz += z; };
+    host.pushEntity = [&](int, double x, double y, double z) { ++pushEntities; ex += x; ey += y; ez += z; };
+    host.entities = [&] {
+        return std::vector<PhysicsEntity>{PhysicsEntity{7, Aabb{10.2, 61.0, 8.0, 10.8, 62.8, 8.6}, 62.6}};
+    };
+    host.exploded = [&](double, double, double, float, int) { ++explosions; };
+    BlockPhysics physics(level, behaviours, items, host, 4321);
+    self = &physics;
+
+    const auto len = [](double x, double y, double z) { return std::sqrt(x * x + y * y + z * z); };
+    TriggerBlast blast;
+    blast.radius = 3.5f;
+    blast.knockbackMultiplier = 1.0f;
+    blast.hasImmuneBlocks = true;
+    blast.immuneBlocks = {blocks.findBlock("barrier").value_or(-1), blocks.findBlock("bedrock").value_or(-1)};
+    blast.triggerBlocks = true;
+    const int reached = physics.triggerExplosion(8.5, 61.0, 8.5, blast);
+    CHECK(reached > 0);
+    CHECK(pushPlayers == 1 && pushEntities == 1);
+    CHECK(hurtPlayer == 0 && hurtEntities == 0 && drops == 0 && explosions == 0);
+    const double playerOne = len(px, py, pz), entityOne = len(ex, ey, ez);
+    CHECK(playerOne > 0.5 && entityOne > 0.5);
+    CHECK(ey > 0.0);  // thrown up, because the eyes are above the blast
+
+    // The knockback multiplier scales the throw (1.75 = Wind Burst II).
+    px = py = pz = ex = ey = ez = 0.0;
+    pushPlayers = pushEntities = 0;
+    blast.knockbackMultiplier = 1.75f;
+    physics.triggerExplosion(8.5, 61.0, 8.5, blast);
+    CHECK(pushPlayers == 1 && pushEntities == 1);
+    CHECK(std::fabs(len(px, py, pz) - playerOne * 1.75) < 1.0e-4);
+    CHECK(std::fabs(len(ex, ey, ez) - entityOne * 1.75) < 1.0e-4);
+
+    // A flying player gets no knockback at all; other bodies still do.
+    px = py = pz = ex = ey = ez = 0.0;
+    pushPlayers = pushEntities = 0;
+    flying = true;
+    physics.triggerExplosion(8.5, 61.0, 8.5, blast);
+    CHECK(pushPlayers == 0 && pushEntities == 1);
+    flying = false;
+
+    // A blast whose radius is zero does nothing.
+    pushPlayers = pushEntities = 0;
+    TriggerBlast tiny = blast;
+    tiny.radius = 0.0f;
+    CHECK(physics.triggerExplosion(8.5, 61.0, 8.5, tiny) == 0);
+    CHECK(pushPlayers == 0 && pushEntities == 0);
+
+    // block_interaction none: no block positions and no trigger blocks, but entities are still thrown.
+    px = py = pz = 0.0;
+    pushPlayers = pushEntities = 0;
+    const auto button = b("stone_button[face=floor,facing=north,powered=false]");
+    level.setBlock(9, 61, 8, button);
+    TriggerBlast none = blast;
+    none.triggerBlocks = false;
+    CHECK(physics.triggerExplosion(8.5, 61.0, 8.5, none) == 0);
+    CHECK(get(9, 61, 8, "powered") == "false");
+    CHECK(pushPlayers == 1 && pushEntities == 1);
+
+    // Trigger blocks: a button, lever, lower wooden door, wooden trapdoor, fence gate, bell and lit candles answer; a campfire and a lit
+    // iron door do not. Copper doors and trapdoors use BlockSetType.COPPER, which opens by wind charge (canOpenByWindCharge = true) even
+    // though not by hand. Put them around the centre, each within the radius.
+    level.setBlock(9, 61, 8, b("stone_button[face=floor,facing=north,powered=false]"));
+    level.setBlock(8, 61, 9, b("lever[face=floor,facing=east,powered=false]"));
+    level.setBlock(6, 61, 8, b("oak_door[facing=east,half=lower,hinge=left,open=false,powered=false]"));
+    level.setBlock(6, 62, 8, b("oak_door[facing=east,half=upper,hinge=left,open=false,powered=false]"));
+    level.setBlock(8, 61, 7, b("oak_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]"));
+    level.setBlock(7, 61, 10, b("oak_fence_gate[facing=north,in_wall=false,open=false,powered=false]"));
+    level.setBlock(9, 61, 10, b("bell[attachment=floor,facing=north,powered=false]"));
+    level.setBlock(10, 61, 8, b("candle[lit=true,candles=1]"));
+    level.setBlock(8, 61, 10, b("campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]"));
+    // A wall of stone (x = 11, z 5..10) with a lever behind it at (12, 61, 7): an immune-set blast loses no power in ordinary blocks, so the
+    // lever is reached through the stone.
+    for (int y = 61; y <= 65; ++y) for (int z = 5; z <= 10; ++z) level.setBlock(11, y, z, stone);
+    level.setBlock(12, 61, 7, b("lever[face=floor,facing=east,powered=false]"));
+    // A wall of barrier (z = 11, x 6..12) with another lever behind it at (9, 61, 12): barrier is in the immune set and stops the rays.
+    for (int y = 61; y <= 65; ++y) for (int x = 6; x <= 12; ++x) level.setBlock(x, y, 11, barrier);
+    level.setBlock(9, 61, 12, b("lever[face=floor,facing=east,powered=false]"));
+    // Iron doors and trapdoors use BlockSetType.IRON (canOpenByWindCharge = false); copper uses COPPER (true).
+    level.setBlock(6, 61, 6, b("iron_door[facing=east,half=lower,hinge=left,open=false,powered=false]"));
+    level.setBlock(6, 62, 6, b("iron_door[facing=east,half=upper,hinge=left,open=false,powered=false]"));
+    level.setBlock(7, 61, 6, b("iron_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]"));
+    level.setBlock(5, 61, 6, b("copper_door[facing=east,half=lower,hinge=left,open=false,powered=false]"));
+    level.setBlock(5, 62, 6, b("copper_door[facing=east,half=upper,hinge=left,open=false,powered=false]"));
+    level.setBlock(8, 61, 5, b("copper_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]"));
+
+    physics.triggerExplosion(8.5, 61.0, 8.5, blast);
+    CHECK(get(9, 61, 8, "powered") == "true");
+    CHECK(get(8, 61, 9, "powered") == "true");
+    CHECK(get(6, 61, 8, "open") == "true" && get(6, 62, 8, "open") == "true");
+    CHECK(get(8, 61, 7, "open") == "true");
+    CHECK(get(7, 61, 10, "open") == "true");
+    CHECK(get(9, 61, 10, "powered") == "false");  // the bell itself is not powered by being rung
+    CHECK(get(10, 61, 8, "lit") == "false");
+    CHECK(get(8, 61, 10, "lit") == "true");        // campfires are not put out by wind charges
+    CHECK(get(12, 61, 7, "powered") == "true");    // reached through stone
+    CHECK(get(9, 61, 12, "powered") == "false");   // stopped by barrier
+    CHECK(get(6, 61, 6, "open") == "false" && get(6, 62, 6, "open") == "false");
+    CHECK(get(7, 61, 6, "open") == "false");
+    CHECK(get(5, 61, 6, "open") == "true" && get(5, 62, 6, "open") == "true");
+    CHECK(get(8, 61, 5, "open") == "true");
+
+    // Nothing above was destroyed; a trigger blast over a cube of dirt breaks none of it, drops nothing, lights no fire and makes no TNT.
+    for (int x = 6; x <= 11; ++x) for (int z = 6; z <= 11; ++z) level.setBlock(x, 61, z, air);
+    for (int y = 61; y <= 63; ++y) level.setBlock(6, y, 6, air);
+    for (int x = 0; x < 16; ++x) for (int z = 0; z < 16; ++z) for (int y = 61; y <= 66; ++y) level.setBlock(x, y, z, air);
+    for (int x = 5; x <= 11; ++x) {
+        for (int z = 5; z <= 11; ++z) {
+            for (int y = 61; y <= 66; ++y) level.setBlock(x, y, z, dirt);
+        }
+    }
+    level.setBlock(13, 61, 8, b("tnt"));
+    drops = 0;
+    explosions = 0;
+    const std::size_t itemCount = items.items().size();
+    physics.triggerExplosion(8.5, 63.5, 8.5, blast);
+    int dirtLeft = 0, fireLeft = 0;
+    for (int x = 5; x <= 11; ++x) {
+        for (int z = 5; z <= 11; ++z) {
+            for (int y = 61; y <= 66; ++y) {
+                dirtLeft += level.block(x, y, z) == dirt ? 1 : 0;
+                const std::string& n = blocks.type(level.block(x, y, z)).name;
+                fireLeft += n == "fire" || n == "soul_fire" ? 1 : 0;
+            }
+        }
+    }
+    CHECK(dirtLeft == 7 * 7 * 6);
+    CHECK(fireLeft == 0 && drops == 0 && explosions == 0 && physics.primedTnt().empty());
+    CHECK(level.block(13, 61, 8) == b("tnt") && items.items().size() == itemCount);
 }
 
 // How long blocks take to dig and what they drop, from the game's tags and loot tables.
@@ -590,6 +781,47 @@ void test_redstone_real(const BlockRegistry& blocks) {
     CHECK(get(3, 62, 14, "lit") == "false");  // (160 ticks of it)
     for (int i = 0; i < 70; ++i) redstone.tick();
     CHECK(get(3, 62, 14, "lit") == "true");   // and lit again
+
+    // Wind charges (BlockBehaviour.onExplosionHit with canTriggerBlocks): buttons, levers, wooden doors/trapdoors/fence gates, bells and
+    // lit candles answer; iron and copper doors/trapdoors, campfires and unlit candles do not. (A fresh row at y = 64, away from the circuitry.)
+    put(2, 63, 2, "stone");
+    put(2, 64, 2, "oak_button[face=floor,facing=north,powered=false]");
+    CHECK(redstone.windCharge(2, 64, 2) && get(2, 64, 2, "powered") == "true");
+    redstone.windCharge(2, 64, 2);  // a powered button is not pressed again
+    CHECK(get(2, 64, 2, "powered") == "true");
+    put(4, 63, 2, "stone");
+    put(4, 64, 2, "lever[face=floor,facing=east,powered=false]");
+    CHECK(redstone.windCharge(4, 64, 2) && get(4, 64, 2, "powered") == "true");
+    CHECK(redstone.windCharge(4, 64, 2) && get(4, 64, 2, "powered") == "false");
+    put(6, 64, 2, "oak_door[facing=east,half=lower,hinge=left,open=false,powered=false]");
+    put(6, 65, 2, "oak_door[facing=east,half=upper,hinge=left,open=false,powered=false]");
+    CHECK(redstone.windCharge(6, 64, 2) && get(6, 64, 2, "open") == "true" && get(6, 65, 2, "open") == "true");
+    put(6, 64, 4, "iron_door[facing=east,half=lower,hinge=left,open=false,powered=false]");
+    put(6, 65, 4, "iron_door[facing=east,half=upper,hinge=left,open=false,powered=false]");
+    redstone.windCharge(6, 64, 4);
+    CHECK(get(6, 64, 4, "open") == "false" && get(6, 65, 4, "open") == "false");
+    put(6, 64, 6, "copper_door[facing=east,half=lower,hinge=left,open=false,powered=false]");
+    put(6, 65, 6, "copper_door[facing=east,half=upper,hinge=left,open=false,powered=false]");
+    CHECK(redstone.windCharge(6, 64, 6) && get(6, 64, 6, "open") == "true" && get(6, 65, 6, "open") == "true");
+    put(8, 64, 2, "oak_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]");
+    CHECK(redstone.windCharge(8, 64, 2) && get(8, 64, 2, "open") == "true");
+    put(8, 64, 4, "iron_trapdoor[facing=north,half=bottom,open=false,powered=false,waterlogged=false]");
+    redstone.windCharge(8, 64, 4);
+    CHECK(get(8, 64, 4, "open") == "false");
+    put(8, 64, 6, "oak_fence_gate[facing=north,in_wall=false,open=false,powered=false]");
+    CHECK(redstone.windCharge(8, 64, 6) && get(8, 64, 6, "open") == "true");
+    put(10, 64, 2, "bell[attachment=floor,facing=north,powered=false]");
+    CHECK(redstone.windCharge(10, 64, 2) && get(10, 64, 2, "powered") == "false");
+    put(10, 64, 4, "candle[lit=true,candles=1]");
+    CHECK(redstone.windCharge(10, 64, 4) && get(10, 64, 4, "lit") == "false");
+    put(10, 64, 6, "candle_cake[lit=true]");
+    CHECK(redstone.windCharge(10, 64, 6) && get(10, 64, 6, "lit") == "false");
+    put(12, 64, 2, "campfire[facing=north,lit=true,signal_fire=false,waterlogged=false]");
+    redstone.windCharge(12, 64, 2);
+    CHECK(get(12, 64, 2, "lit") == "true");
+    put(12, 64, 4, "beehive[facing=north]");
+    redstone.windCharge(12, 64, 4);  // no bees here; the hive is simply not changed
+    CHECK(blocks.type(level.block(12, 64, 4)).name == "beehive");
 }
 
 
@@ -1384,6 +1616,79 @@ void test_enchantments_real(const std::filesystem::path& dataDir, const ItemRegi
     applyEnchantment(trident, "minecraft:impaling", 3);
     CHECK(near(enchantmentAttackBonus(trident, "guardian", *registry), 7.5f));
     CHECK(enchantmentAttackBonus(trident, "zombie", *registry) == 0.0f);
+    // Wind burst (26.4 data): the post_attack explode effect on the attacker, gated by fall_distance >= 1.5 and not flying.
+    const EnchantmentDef* windDef = registry->find("minecraft:wind_burst");
+    CHECK(windDef != nullptr && windDef->explode.has_value());
+    if (windDef != nullptr && windDef->explode.has_value()) {
+        const ExplodeEffect& ex = *windDef->explode;
+        CHECK(near(ex.radius.at(1), 3.5f) && near(ex.radius.at(3), 3.5f));
+        CHECK(ex.triggerBlocks);
+        CHECK(near(ex.knockbackAt(1), 1.2f) && near(ex.knockbackAt(2), 1.75f) && near(ex.knockbackAt(3), 2.2f));
+        CHECK(near(ex.knockbackAt(4), 1.5f + 0.35f * 3.0f));  // the lookup's linear fallback past the listed levels
+        CHECK(ex.immuneBlocks == "blocks_wind_charge_explosions");
+        CHECK(ex.largeParticle == "gust_emitter_large" && ex.smallParticle == "gust_emitter_small");
+        CHECK(ex.sound == "entity.wind_charge.wind_burst");
+        CHECK(near(static_cast<float>(ex.minFallDistance), 1.5f) && ex.requiresNotFlying && ex.directAttacker);
+        CHECK(registry->blockTag("blocks_wind_charge_explosions", "barrier"));
+        CHECK(registry->blockTag("blocks_wind_charge_explosions", "bedrock"));
+        CHECK(!registry->blockTag("blocks_wind_charge_explosions", "stone"));
+    }
+    ItemStack windMace = item("mace");
+    CHECK(!enchantmentWindBurst(windMace, *registry).has_value());
+    applyEnchantment(windMace, "minecraft:wind_burst", 2);
+    const std::optional<WindBurstEffect> wind = enchantmentWindBurst(windMace, *registry);
+    CHECK(wind.has_value() && wind->level == 2 && wind->explode != nullptr);
+    if (wind.has_value() && wind->explode != nullptr) {
+        CHECK(windBurstRequirementsMet(*wind->explode, 1.5, false));
+        CHECK(!windBurstRequirementsMet(*wind->explode, 1.49, false));
+        CHECK(!windBurstRequirementsMet(*wind->explode, 2.0, true));
+        CHECK(!windBurstRequirementsMet(*wind->explode, 0.0, false));
+    }
+    // ExplodeEffect -> ServerExplosion's SimpleExplosionDamageCalculator: the radius is max(radius(level), 0), the knockback is the level's
+    // lookup value, block_interaction "trigger" collects positions, and the immune tag resolves to the block indices it names.
+    const auto blocks = BlockRegistry::loadFromGameData(dataDir, std::filesystem::temp_directory_path() / "falcon_world_tests_cache", error);
+    CHECK(blocks != nullptr);
+    if (wind.has_value() && wind->explode != nullptr && blocks != nullptr) {
+        const TriggerBlast blast = windBurstBlast(*wind->explode, 2, *blocks, *registry);
+        CHECK(near(blast.radius, 3.5f));
+        CHECK(near(blast.knockbackMultiplier, 1.75f));
+        CHECK(blast.triggerBlocks);
+        CHECK(blast.hasImmuneBlocks);
+        const auto has = [&](const char* name) {
+            const int index = blocks->findBlock(name).value_or(-1);
+            return std::find(blast.immuneBlocks.begin(), blast.immuneBlocks.end(), index) != blast.immuneBlocks.end();
+        };
+        CHECK(has("barrier") && has("bedrock"));
+        CHECK(!has("stone") && !has("air"));
+        // A negative radius is clamped to zero; an effect with no immune tag leaves hasImmuneBlocks false.
+        ExplodeEffect plain = *wind->explode;
+        plain.radius = LinearAmount{-1.0f, 0.0f};
+        plain.immuneBlocks.clear();
+        const TriggerBlast none = windBurstBlast(plain, 1, *blocks, *registry);
+        CHECK(none.radius == 0.0f && !none.hasImmuneBlocks && none.immuneBlocks.empty());
+        CHECK(near(none.knockbackMultiplier, 1.2f));
+        // A tag that names no block in the registry still counts as an immune set (the Optional is present) and resolves empty.
+        plain.immuneBlocks = "no_such_immune_tag";
+        const TriggerBlast emptyTag = windBurstBlast(plain, 3, *blocks, *registry);
+        CHECK(emptyTag.hasImmuneBlocks && emptyTag.immuneBlocks.empty());
+        // A disabled block_interaction ("none") does not collect positions but still pushes.
+        plain.triggerBlocks = false;
+        plain.immuneBlocks.clear();
+        CHECK(!windBurstBlast(plain, 1, *blocks, *registry).triggerBlocks);
+        // A wind charge has its own fixed explosion: radius 1.2, knockback multiplier 1.22, block_interaction trigger, and the same immune
+        // block tag as Wind Burst (WindCharge's SimpleExplosionDamageCalculator(true, false, 1.22f, #blocks_wind_charge_explosions)).
+        const TriggerBlast charge = windChargeBlast(*blocks, *registry);
+        CHECK(near(charge.radius, 1.2f));
+        CHECK(near(charge.knockbackMultiplier, 1.22f));
+        CHECK(charge.triggerBlocks);
+        CHECK(charge.hasImmuneBlocks);
+        const auto hasCharge = [&](const char* name) {
+            const int index = blocks->findBlock(name).value_or(-1);
+            return std::find(charge.immuneBlocks.begin(), charge.immuneBlocks.end(), index) != charge.immuneBlocks.end();
+        };
+        CHECK(hasCharge("barrier") && hasCharge("bedrock"));
+        CHECK(!hasCharge("stone") && !hasCharge("air"));
+    }
 }
 
 // The fishing rod's loot: gameplay/fishing.json and the fish, junk and treasure tables it rolls. The categories are the game's own
@@ -1845,7 +2150,335 @@ void test_structure_template() {
     CHECK(sawNbt);  // (a chest's contents are the block entity's tag, which the placer must be able to see)
 }
 
+// Player.attack's numbers (26.3 bytecode): the cooldown scale, the enchanted part scaled by the charge, mace smash bonus before the crit,
+// canCriticalAttack's conditions, the sweep test, the sweep damage and the mace's knockback throw.
+void test_melee_rules() {
+    using namespace falcon;
+    MeleeAttacker full;
+    full.attackDamage = 6.0f;       // iron sword: 1 base + 5
+    full.attackSpeed = 4.0f;        // (test speed: delay 5 ticks)
+    full.ticksSinceAttack = 100;
+    full.onGround = true;
+    MeleeEnchantments none;
+    MeleeWeapon sword;
+    MeleeResult r = computeMeleeAttack(full, none, sword, true);
+    CHECK(std::fabs(r.strength - 1.0f) < 1.0e-6f);
+    CHECK(r.strong && !r.crit && !r.sprintKnockback && !r.sweep);
+    CHECK(std::fabs(r.damage - 6.0f) < 1.0e-5f);
+
+    // A half-charged hit (1.6 speed -> 12.5 tick delay, 6.5/12.5 = 0.52): base is scaled 0.2 + 0.8*s^2, and the enchantment's bonus is s * bonus.
+    MeleeAttacker half = full;
+    half.attackSpeed = 1.6f;
+    half.ticksSinceAttack = 6;
+    MeleeEnchantments sharp;
+    sharp.attackBonus = 3.0f;
+    r = computeMeleeAttack(half, sharp, sword, true);
+    CHECK(std::fabs(r.strength - 0.52f) < 1.0e-6f);
+    CHECK(std::fabs(r.base - 6.0f * (0.2f + 0.52f * 0.52f * 0.8f)) < 1.0e-5f);
+    CHECK(std::fabs(r.enchantedBonus - 0.52f * 3.0f) < 1.0e-5f);
+    CHECK(std::fabs(r.damage - (r.base + 1.56f)) < 1.0e-5f);
+    CHECK(!r.strong && !r.crit);
+
+    // Strong is strictly above 0.9: 4.5/5 = 0.9 is not strong, 5.5/5 clamps to 1 and is.
+    MeleeAttacker edge = full;
+    edge.ticksSinceAttack = 4;
+    r = computeMeleeAttack(edge, none, sword, true);
+    CHECK(std::fabs(r.strength - 0.9f) < 1.0e-6f && !r.strong);
+    edge.ticksSinceAttack = 5;
+    r = computeMeleeAttack(edge, none, sword, true);
+    CHECK(r.strong);
+    // A sprinting strong hit adds sprint knockback and rules out both the crit and the sweep.
+    MeleeAttacker sprinting = full;
+    sprinting.sprinting = true;
+    r = computeMeleeAttack(sprinting, none, sword, true);
+    CHECK(r.strong && r.sprintKnockback && !r.crit && !r.sweep);
+
+    // A falling hit crits for x1.5 on the base only; the enchanted bonus is added after the crit.
+    MeleeAttacker falling = full;
+    falling.fallDistance = 2.0;
+    falling.onGround = false;
+    r = computeMeleeAttack(falling, sharp, sword, true);
+    CHECK(r.strong && r.crit && !r.sweep);
+    CHECK(std::fabs(r.base - 6.0f * 1.5f) < 1.0e-5f);
+    CHECK(std::fabs(r.damage - (9.0f + 3.0f)) < 1.0e-5f);
+
+    // canCriticalAttack: every one of its conditions is required; a non-living target (boat, minecart) never crits.
+    MeleeAttacker blocked = falling;
+    blocked.onGround = true;
+    CHECK(!computeMeleeAttack(blocked, none, sword, true).crit);
+    blocked = falling;
+    blocked.onClimbable = true;
+    CHECK(!computeMeleeAttack(blocked, none, sword, true).crit);
+    blocked = falling;
+    blocked.inWater = true;
+    CHECK(!computeMeleeAttack(blocked, none, sword, true).crit);
+    blocked = falling;
+    blocked.mobilityRestricted = true;
+    CHECK(!computeMeleeAttack(blocked, none, sword, true).crit);
+    blocked = falling;
+    blocked.passenger = true;
+    CHECK(!computeMeleeAttack(blocked, none, sword, true).crit);
+    blocked = falling;
+    blocked.sprinting = true;
+    CHECK(!computeMeleeAttack(blocked, none, sword, true).crit);
+    blocked = falling;
+    blocked.fallDistance = 0.0;
+    CHECK(!computeMeleeAttack(blocked, none, sword, true).crit);
+    CHECK(!computeMeleeAttack(falling, none, sword, false).crit);
+
+    // Mace: canSmashAttack is fallDistance > 1.5 and not gliding; getAttackDamageBonus's curve is 4*fall up to 3, then 2 a block to 8, then 1.
+    MeleeWeapon mace;
+    mace.mace = true;
+    MeleeAttacker smash = full;
+    smash.attackDamage = 7.0f;  // mace: 1 base + 6
+    smash.fallDistance = 1.5;
+    CHECK(!maceCanSmashAttack(1.5, false));
+    CHECK(maceCanSmashAttack(1.5001, false));
+    CHECK(!maceCanSmashAttack(10.0, true));
+    r = computeMeleeAttack(smash, none, mace, true);
+    CHECK(!r.smash && std::fabs(r.damage - 7.0f) < 1.0e-5f);
+    CHECK(std::fabs(maceSmashDamage(3.0, 0.0f) - 12.0f) < 1.0e-5f);
+    CHECK(std::fabs(maceSmashDamage(4.0, 0.0f) - 14.0f) < 1.0e-5f);
+    CHECK(std::fabs(maceSmashDamage(8.0, 0.0f) - 22.0f) < 1.0e-5f);
+    CHECK(std::fabs(maceSmashDamage(9.0, 0.0f) - 23.0f) < 1.0e-5f);
+    smash.fallDistance = 4.0;
+    smash.onGround = false;
+    r = computeMeleeAttack(smash, none, mace, true);
+    CHECK(r.smash);
+    CHECK(std::fabs(r.base - (7.0f + 14.0f) * 1.5f) < 1.0e-4f);  // crit: falling, airborne, not sprinting
+    // Density (smash_damage_per_fallen_block 2.5 at level V) is added at full fall distance before the crit.
+    r = computeMeleeAttack(smash, MeleeEnchantments{0.0f, 2.5f}, mace, true);
+    CHECK(std::fabs(r.base - (7.0f + 14.0f + 10.0f) * 1.5f) < 1.0e-4f);
+    smash.inWater = true;  // no crit, so the smash bonus stays at x1
+    r = computeMeleeAttack(smash, MeleeEnchantments{0.0f, 2.5f}, mace, true);
+    CHECK(!r.crit && std::fabs(r.base - (7.0f + 14.0f + 10.0f)) < 1.0e-4f);
+    // A non-mace falling hit gets no smash damage.
+    smash = full;
+    smash.fallDistance = 9.0;
+    smash.onGround = false;
+    r = computeMeleeAttack(smash, none, sword, true);
+    CHECK(!r.smash && std::fabs(r.damage - 9.0f) < 1.0e-5f);
+
+    // isSweepAttack: strong, not a crit, no sprint knockback, on the ground, moving slower than speed * 2.5, holding a sword.
+    MeleeAttacker walking = full;
+    walking.onGround = true;
+    walking.mainHandSword = true;
+    walking.movementSpeed = 0.1f;
+    const double reach = static_cast<double>(walking.movementSpeed) * 2.5;
+    walking.horizontalSpeedSqr = std::nextafter(reach * reach, 0.0);
+    r = computeMeleeAttack(walking, none, sword, true);
+    CHECK(r.strong && r.sweep && !r.crit && !r.sprintKnockback);
+    walking.horizontalSpeedSqr = reach * reach;
+    CHECK(!computeMeleeAttack(walking, none, sword, true).sweep);
+    walking.horizontalSpeedSqr = 0.0;
+    walking.mainHandSword = false;
+    CHECK(!computeMeleeAttack(walking, none, sword, true).sweep);
+    walking.mainHandSword = true;
+    MeleeAttacker sprintFoot = walking;
+    sprintFoot.sprinting = true;
+    CHECK(!computeMeleeAttack(sprintFoot, none, sword, true).sweep);
+    // doSweepAttack: 1 + sweeping ratio * the post-crit base, then each victim takes (that + its enchanted bonus) * the attack charge.
+    CHECK(std::fabs(sweepBaseDamage(10.0f, 0.5f) - 6.0f) < 1.0e-5f);
+    CHECK(std::fabs(sweepBaseDamage(10.0f, 0.0f) - 1.0f) < 1.0e-5f);
+    CHECK(std::fabs(sweepVictimDamage(6.0f, 2.0f, 0.52f) - 4.16f) < 1.0e-5f);
+
+    // MaceItem.knockback: power = (3.5 - length) * 0.7 * (fall > 5 ? 2 : 1) * (1 - resistance) applied to the normalized vector's x/z, with a
+    // fixed 0.7 upward push. Nothing at 3.5 blocks or farther, and knockback resistance scales the power down.
+    MaceKnockback k = maceKnockbackFor(3.0, 0.0, 0.0, 6.0, 0.0);
+    CHECK(k.pushes);
+    CHECK(std::fabs(k.x - 0.7) < 1.0e-9 && std::fabs(k.y - 0.7) < 1.0e-9 && std::fabs(k.z) < 1.0e-9);
+    k = maceKnockbackFor(3.0, 0.0, 0.0, 5.0, 0.0);
+    CHECK(std::fabs(k.x - 0.35) < 1.0e-9 && std::fabs(k.y - 0.7) < 1.0e-9);
+    k = maceKnockbackFor(3.0, 0.0, 0.0, 6.0, 0.5);
+    CHECK(std::fabs(k.x - 0.35) < 1.0e-9);
+    k = maceKnockbackFor(3.5, 0.0, 0.0, 6.0, 0.0);
+    CHECK(!k.pushes);
+    k = maceKnockbackFor(1.5, 0.0, 2.0, 6.0, 0.0);  // length 2.5: power 1.4, direction (0.6, 0, 0.8)
+    CHECK(k.pushes && std::fabs(k.x - 0.84) < 1.0e-9 && std::fabs(k.z - 1.12) < 1.0e-9 && std::fabs(k.y - 0.7) < 1.0e-9);
+    k = maceKnockbackFor(0.0, 3.0, 0.0, 6.0, 0.0);  // vertical: normalized x/z are zero, the upward push is still 0.7
+    CHECK(k.pushes && std::fabs(k.x) < 1.0e-9 && std::fabs(k.y - 0.7) < 1.0e-9 && std::fabs(k.z) < 1.0e-9);
+
+    // Player.attack returns before the strong test, sprint sound, mace bonus and hurt when the charged base and the enchanted bonus are both
+    // non-positive. The check comes before the mace's falling bonus, so even a falling mace hit with a zero attack damage is skipped.
+    MeleeAttacker noDamage = full;
+    noDamage.attackDamage = 0.0f;
+    noDamage.sprinting = true;
+    r = computeMeleeAttack(noDamage, none, sword, true);
+    CHECK(r.skipped && !r.strong && !r.sprintKnockback && !r.smash && r.damage == 0.0f);
+    noDamage.fallDistance = 4.0;
+    noDamage.onGround = false;
+    r = computeMeleeAttack(noDamage, none, mace, true);
+    CHECK(r.skipped && !r.smash && !r.crit && r.damage == 0.0f);
+    // A positive enchanted bonus keeps the hit alive even when the charged base is zero.
+    r = computeMeleeAttack(noDamage, sharp, sword, true);
+    CHECK(!r.skipped && std::fabs(r.damage - r.enchantedBonus) < 1.0e-6f && r.enchantedBonus > 0.0f);
+
+    // attackVisualEffects: crit sound + crit particles; strong/weak sound only when neither crit nor sweep; magic crit whenever f > 0.
+    MeleeVisualEffects v = meleeVisualEffects(computeMeleeAttack(falling, sharp, sword, true));
+    CHECK(v.crit && v.magicCrit && v.sound == "entity.player.attack.crit");
+    v = meleeVisualEffects(computeMeleeAttack(falling, none, sword, true));
+    CHECK(v.crit && !v.magicCrit && v.sound == "entity.player.attack.crit");
+    MeleeAttacker sweeping = walking;
+    sweeping.mainHandSword = true;
+    sweeping.horizontalSpeedSqr = 0.0;
+    r = computeMeleeAttack(sweeping, sharp, sword, true);
+    CHECK(r.sweep);
+    v = meleeVisualEffects(r);
+    CHECK(!v.crit && v.magicCrit && v.sound.empty());
+    v = meleeVisualEffects(computeMeleeAttack(full, none, sword, true));
+    CHECK(!v.crit && !v.magicCrit && v.sound == "entity.player.attack.strong");
+    MeleeAttacker weakCharge = full;
+    weakCharge.ticksSinceAttack = 0;
+    v = meleeVisualEffects(computeMeleeAttack(weakCharge, none, sword, true));
+    CHECK(!v.crit && !v.magicCrit && v.sound == "entity.player.attack.weak");
+    MeleeResult critSweep;
+    critSweep.crit = true;
+    critSweep.sweep = true;
+    critSweep.strong = true;
+    critSweep.enchantedBonus = 1.0f;
+    v = meleeVisualEffects(critSweep);
+    CHECK(v.crit && v.magicCrit && v.sound == "entity.player.attack.crit");
+
+    // causeExtraKnockback adds 0.5 only for a sprinting strong hit. The knockback enchantment's data value is scaled by 0.5 when read
+    // through EnchantmentHelper.modifyKnockback (0.5 a level).
+    CHECK(std::fabs(meleeExtraKnockback(0.0f, false)) < 1.0e-9f);
+    CHECK(std::fabs(meleeExtraKnockback(0.0f, true) - 0.5f) < 1.0e-9f);
+    CHECK(std::fabs(meleeExtraKnockback(1.0f, true) - 1.5f) < 1.0e-9f);
+    CHECK(std::fabs(meleeKnockbackBonus(0.0f)) < 1.0e-9f);
+    CHECK(std::fabs(meleeKnockbackBonus(2.0f) - 1.0f) < 1.0e-9f);
+    CHECK(std::fabs(meleeKnockbackBonus(3.0f) - 1.5f) < 1.0e-9f);
+
+    // LivingEntity.knockback scales its amount by 1 - KNOCKBACK_RESISTANCE: ravagers carry 0.75, zoglins 0.6, every other species none.
+    CHECK(std::fabs(meleeKnockbackResistance("ravager") - 0.75f) < 1.0e-9f);
+    CHECK(std::fabs(meleeKnockbackResistance("zoglin") - 0.6f) < 1.0e-9f);
+    CHECK(meleeKnockbackResistance("pig") == 0.0f);
+    CHECK(meleeKnockbackResistance("") == 0.0f);
+
+    // doSweepAttack's reach box is the victim's box inflated by 1 horizontally and 0.25 vertically, and the sweep particle sits one block in
+    // front of the attacker at half height, carrying the same horizontal direction as its zero-count offset.
+    const Aabb reachBox = sweepReach(Aabb{0.0, 1.0, 0.0, 1.0, 3.0, 1.0});
+    CHECK(reachBox.minX == -1.0 && reachBox.minY == 0.75 && reachBox.minZ == -1.0);
+    CHECK(reachBox.maxX == 2.0 && reachBox.maxY == 3.25 && reachBox.maxZ == 2.0);
+    // Entity.getY(0.5) is position.y + getBbHeight() * 0.5: a standing player (1.8 high) puts it 0.9 above the feet, not 0.5.
+    SweepParticleOrigin sp = sweepParticleOrigin(1.0, 2.0, 3.0, 1.8, 0.0f);
+    CHECK(std::fabs(sp.x - 1.0) < 1.0e-6 && std::fabs(sp.y - 2.9) < 1.0e-9 && std::fabs(sp.z - 4.0) < 1.0e-6);
+    CHECK(std::fabs(sp.dx) < 1.0e-6 && std::fabs(sp.dy) < 1.0e-9 && std::fabs(sp.dz - 1.0) < 1.0e-6);
+    sp = sweepParticleOrigin(1.0, 2.0, 3.0, 1.8, 90.0f);
+    CHECK(std::fabs(sp.x - 0.0) < 1.0e-6 && std::fabs(sp.y - 2.9) < 1.0e-9 && std::fabs(sp.z - 3.0) < 1.0e-6);
+    CHECK(std::fabs(sp.dx + 1.0) < 1.0e-6 && std::fabs(sp.dy) < 1.0e-9 && std::fabs(sp.dz) < 1.0e-6);
+    sp = sweepParticleOrigin(1.0, 2.0, 3.0, 1.0, 0.0f);
+    CHECK(std::fabs(sp.y - 2.5) < 1.0e-9);
+
+    // MaceItem.hurtEnemy picks the smash sound: heavy when the victim is on the ground and the fall was over five blocks.
+    CHECK(maceSmashSound(true, 5.0) == "item.mace.smash_ground");
+    CHECK(maceSmashSound(true, 5.0001) == "item.mace.smash_ground_heavy");
+    CHECK(maceSmashSound(false, 10.0) == "item.mace.smash_air");
+    CHECK(maceSmashSound(false, 0.0) == "item.mace.smash_air");
+
+    // damageStatsAndHearts: the stat counts the health actually lost (rounded to tenths), and the heart particles only appear above two points,
+    // one for each whole half-damage step.
+    CHECK(meleeDamageDealtStat(2.35f) == 24);
+    CHECK(meleeDamageDealtStat(0.1f) == 1);
+    CHECK(meleeDamageIndicatorCount(2.0f) == 0);
+    CHECK(meleeDamageIndicatorCount(2.01f) == 1);
+    CHECK(meleeDamageIndicatorCount(5.9f) == 2);
+    CHECK(meleeDamageIndicatorCount(6.0f) == 3);
+
+    // ServerLevel.sendParticles with count > 0 scatters each damage indicator by a Gaussian of 0.1 across x/z (none in y) and uses the
+    // packet's 0.2 speed as the velocity's Gaussian spread on all three axes; the point is victim.getY(0.5) = feet + half the victim's height.
+    const MeleeParticleSpawn dp = meleeDamageIndicator(1.0, 2.0, 3.0, 1.8, 1.0, -2.0, 0.5);
+    CHECK(std::fabs(dp.x - 1.1) < 1.0e-9 && std::fabs(dp.y - 2.9) < 1.0e-9 && std::fabs(dp.z - 3.05) < 1.0e-9);
+    CHECK(std::fabs(dp.vx - 0.2) < 1.0e-9 && std::fabs(dp.vy + 0.4) < 1.0e-9 && std::fabs(dp.vz - 0.1) < 1.0e-9);
+    const MeleeParticleSpawn dpTall = meleeDamageIndicator(1.0, 2.0, 3.0, 2.0, 0.0, 0.0, 0.0);
+    CHECK(std::fabs(dpTall.y - 3.0) < 1.0e-9);
+
+    // doSweepAttack skips the struck victim, anyone allied to the attacker, marker armor stands, and anything 3 blocks or farther from the attacker.
+    CHECK(sweepTargetEligible(false, false, false, 0.0));
+    CHECK(sweepTargetEligible(false, false, false, 8.999));
+    CHECK(!sweepTargetEligible(false, false, false, 9.0));
+    CHECK(!sweepTargetEligible(true, false, false, 1.0));
+    CHECK(!sweepTargetEligible(false, true, false, 1.0));
+    CHECK(!sweepTargetEligible(false, false, true, 1.0));
+
+    // MaceItem.knockback's predicate: distance is measured from the struck victim, up to and including 3.5 blocks; the victim's own tamed animals
+    // and creative flying players are left alone.
+    CHECK(maceKnockbackTargetEligible(false, false, false, false, false, false, false, 12.25));
+    CHECK(!maceKnockbackTargetEligible(false, false, false, false, false, false, false, 12.2501));
+    CHECK(!maceKnockbackTargetEligible(true, false, false, false, false, false, false, 0.0));
+    CHECK(!maceKnockbackTargetEligible(false, true, false, false, false, false, false, 0.0));
+    CHECK(!maceKnockbackTargetEligible(false, false, true, false, false, false, false, 0.0));
+    CHECK(!maceKnockbackTargetEligible(false, false, false, true, false, false, false, 0.0));
+    CHECK(!maceKnockbackTargetEligible(false, false, false, false, true, false, false, 0.0));
+    CHECK(!maceKnockbackTargetEligible(false, false, false, false, false, true, false, 0.0));
+    CHECK(!maceKnockbackTargetEligible(false, false, false, false, false, false, true, 0.0));
+
+    // ClientPacketListener.handleExplosion's pitch: (1 + (a - b) * 0.2) * 0.7.
+    CHECK(std::fabs(explosionSoundPitch(0.0f, 0.0f) - 0.7f) < 1.0e-6f);
+    CHECK(std::fabs(explosionSoundPitch(1.0f, 0.0f) - 0.84f) < 1.0e-6f);
+    CHECK(std::fabs(explosionSoundPitch(0.0f, 1.0f) - 0.56f) < 1.0e-6f);
+}
+
+// Loot in the containers structures leave behind: the chest tables roll through the same BlockLoot the fishing table uses,
+// fillLootContainer spreads the stacks over the empty slots the way LootTable.fill does, and a storage keeps its pending
+// table and seed across a save.
+void test_chest_loot_real(const std::filesystem::path& dataDir, const BlockRegistry& blocks, const ItemRegistry& items) {
+    const BlockLoot loot(dataDir, blocks);
+    std::mt19937 rng(12345);
+    // The tables the structure pieces and code-built chests name all exist in the game's data and roll real items.
+    for (const char* table : {"chests/ruined_portal", "chests/desert_pyramid", "chests/shipwreck_treasure", "chests/underwater_ruin_small",
+                              "chests/underwater_ruin_big", "chests/woodland_mansion", "chests/end_city_treasure", "chests/nether_bridge",
+                              "chests/jungle_temple", "chests/abandoned_camp_common_chest", "barrels/abandoned_camp_barrel", "chests/buried_treasure",
+                              "chests/igloo_chest", "chests/simple_dungeon", "chests/shipwreck_map", "chests/shipwreck_supply"}) {
+        bool rolledAny = false;
+        for (int attempt = 0; attempt < 24 && !rolledAny; ++attempt) {
+            const std::vector<ItemStack> rolled = loot.roll(table, rng);
+            for (const ItemStack& stack : rolled) {
+                CHECK(!stack.isEmpty() && stack.count > 0);
+                rolledAny = rolledAny || !stack.isEmpty();
+            }
+        }
+        if (!rolledAny) std::printf("  chest loot: %s rolled nothing in 24 tries\n", table);
+        CHECK(rolledAny);
+    }
+    // LootTable.fill's split: 10 diamonds and 3 gold rolled into a 27-slot chest keep their total; the stacks are split and
+    // spread over several slots (shuffleAndSplitItems), never one merged pile, and every slot holds one of the two items.
+    const auto diamond = items.find("diamond"), gold = items.find("gold_ingot");
+    CHECK(diamond.has_value() && gold.has_value());
+    if (diamond && gold) {
+        for (std::uint32_t seed = 1; seed <= 20; ++seed) {
+            SimpleContainer chest(27);
+            std::mt19937 fillRng(seed);
+            fillLootContainer(chest, {ItemStack(*diamond, 10), ItemStack(*gold, 3)}, fillRng);
+            int total = 0, used = 0, diamonds = 0, golds = 0;
+            for (int i = 0; i < chest.size(); ++i) {
+                if (chest.item(i).isEmpty()) continue;
+                ++used;
+                total += chest.item(i).count;
+                if (chest.item(i).item == *diamond) diamonds += chest.item(i).count;
+                else if (chest.item(i).item == *gold) golds += chest.item(i).count;
+            }
+            CHECK(total == 13 && diamonds == 10 && golds == 3);
+            CHECK(used >= 2 && used <= 13);
+        }
+    }
+    // An unrolled structure chest saves and loads its loot table and seed.
+    BlockStorages storages;
+    BlockStorage& chest = storages.ensure({10, 64, -3}, StorageKind::Chest);
+    chest.lootTable = "chests/ruined_portal";
+    chest.lootSeed = 424242;
+    const NbtTag saved = storages.toNbt();
+    BlockStorages loaded;
+    loaded.fromNbt(saved);
+    BlockStorage* back = loaded.find({10, 64, -3});
+    CHECK(back != nullptr);
+    if (back != nullptr) {
+        CHECK(back->lootTable == "chests/ruined_portal" && back->lootSeed == 424242 && !back->lootRolled && back->items.item(0).isEmpty());
+    }
+    std::printf("  chest loot: tables roll, stacks split into empty slots, pending loot tables survive a save\n");
+}
+
 int main() {
+    test_melee_rules();
     const auto assets = locateAssets(std::nullopt);
     if (!assets.location) {
         std::printf("world rule tests skipped: no game data found\n");
@@ -1867,9 +2500,11 @@ int main() {
     installBlockRegistry(blocks);
     installItemRegistry(items);
     test_mining_real(dataDir, *blocks, *items);
+    test_chest_loot_real(dataDir, *blocks, *items);
     test_enchantments_real(dataDir, *items);
     test_fishing_loot_real(dataDir, *blocks, *items);
     test_block_physics_real(dataDir, *blocks);
+    test_wind_burst_physics_real(dataDir, *blocks);
     test_commands_real(dataDir, *blocks);
     test_redstone_real(*blocks);
     test_redstone_machines_real(*blocks);

@@ -4,6 +4,7 @@
 
 #include "falcon/world/block_render.hpp"
 #include "falcon/world/components.hpp"
+#include "falcon/world/loot.hpp"
 #include "falcon/world/recipes.hpp"
 #include "falcon/util/log.hpp"
 
@@ -51,6 +52,61 @@ int directionOfFace(int face) {
 
 // ChestBlock.getConnectedDirection: where the other half of a double chest is.
 static int connectedDirection(int facing, std::string_view type) { return type == "left" ? clockwise(facing) : counterClockwise(facing); }
+
+// ---- loot in the containers structures leave behind ----
+// A structure's chest carries the game's loot table; it is rolled the first time anything looks inside, as
+// RandomizableContainerBlockEntity.unpackLootTable does (LootTable.fill: roll, split the stacks, shuffle them into slots).
+void GameSession::prepareLootStorage(BlockStorage& storage) {
+    if (storage.lootTable.empty() || storage.lootRolled) return;
+    storage.lootRolled = true;
+    const std::string table = storage.lootTable;
+    storage.lootTable.clear();
+    if (!loot_) return;
+    // A template's LootTableSeed pins the draw; a seed of 0 (or none) is a fresh roll from the session's own random.
+    std::mt19937 random = storage.lootSeed != 0 ? std::mt19937(static_cast<std::uint32_t>(storage.lootSeed)) : std::mt19937(rng_());
+    std::vector<ItemStack> rolled = loot_->roll(table, random);
+    fillLootContainer(storage.items, std::move(rolled), random);
+}
+
+void GameSession::adoptChunkLoot(const Chunk& chunk) {
+    const Level& level = renderer_.level();
+    for (const PendingLoot& loot : chunk.pendingLoot) {
+        const Block block = level.block(loot.x, loot.y, loot.z);
+        const StorageKind kind = storageKindOf(registry_->type(block).name);
+        if (kind == StorageKind::None || kind == StorageKind::EnderChest) continue;
+        const std::array<int, 3> pos{loot.x, loot.y, loot.z};
+        BlockStorage& storage = storages_.ensure(pos, kind);
+        if (storage.lootRolled || !storage.lootTable.empty()) continue;  // (already seeded, or something is in it)
+        bool empty = true;
+        for (int i = 0; i < storage.items.size() && empty; ++i) empty = storage.items.item(i).isEmpty();
+        if (!empty) continue;
+        storage.lootTable = loot.table;
+        storage.lootSeed = loot.hasSeed ? loot.seed : 0;
+    }
+}
+
+void GameSession::adoptPendingLoot() {
+    if (remote_ || !registry_ || !loot_) return;
+    const Level& level = renderer_.level();
+    for (const auto& [cp, chunk] : level.chunks()) {
+        if (chunk == nullptr || !lootScanned_.insert(cp).second) continue;
+        adoptChunkLoot(*chunk);
+    }
+}
+
+BlockStorage& GameSession::containerStorage(const std::array<int, 3>& pos, StorageKind kind) {
+    // Make sure the container's chunk has handed its structure loot over before the storage is made: a chest opened the
+    // moment its chunk arrives must not come up empty and miss its roll.
+    if (registry_ && !remote_) {
+        const ChunkPos cp{chunkOf(pos[0]), chunkOf(pos[2])};
+        if (lootScanned_.insert(cp).second) {
+            if (const Chunk* chunk = renderer_.level().chunk(cp)) adoptChunkLoot(*chunk);
+        }
+    }
+    BlockStorage& storage = storages_.ensure(pos, kind);
+    prepareLootStorage(storage);
+    return storage;
+}
 
 // A chest that was just put down joins a single chest of the same facing next to it (ChestBlock.getStateForPlacement), and that chest becomes the other half
 // (ChestBlock.updateShape). Sneaking joins only the chest that was clicked on the side.
@@ -367,7 +423,7 @@ bool GameSession::useBlockContainer(int x, int y, int z) {
             return true;
         case StorageKind::Chest: {
             if (blockedAbove(x, y, z)) return true;  // ChestBlock.isChestBlockedAt: a solid block on top keeps it shut
-            BlockStorage& self = storages_.ensure(pos, kind);
+            BlockStorage& self = containerStorage(pos, kind);
             const std::string_view type = registry_->get(block, "type");
             const int facing = directionOf(registry_->get(block, "facing"));
             if ((type == "left" || type == "right") && facing >= 0) {
@@ -376,7 +432,7 @@ bool GameSession::useBlockContainer(int x, int y, int z) {
                 const Block other = renderer_.level().block(px, y, pz);
                 if (registry_->state(other).block == registry_->state(block).block && registry_->get(other, "type") != "single") {
                     if (blockedAbove(px, y, pz)) return true;
-                    BlockStorage& partner = storages_.ensure({px, y, pz}, kind);
+                    BlockStorage& partner = containerStorage({px, y, pz}, kind);
                     // The right half is the first of the two (DoubleBlockCombiner: the "first" block of a double chest is the right one).
                     openCompound_ = type == "right" ? std::make_unique<CompoundContainer>(self.items, partner.items) : std::make_unique<CompoundContainer>(partner.items, self.items);
                     openLocalMenu(RemoteMenuKind::Chest, 6, openCompound_.get(), false, text("container.chestDouble"), kind, &pos);
@@ -387,27 +443,27 @@ bool GameSession::useBlockContainer(int x, int y, int z) {
             return true;
         }
         case StorageKind::Barrel:
-            openLocalMenu(RemoteMenuKind::Chest, 3, &storages_.ensure(pos, kind).items, false, text("container.barrel"), kind, &pos);
+            openLocalMenu(RemoteMenuKind::Chest, 3, &containerStorage(pos, kind).items, false, text("container.barrel"), kind, &pos);
             return true;
         case StorageKind::Shulker:
-            openLocalMenu(RemoteMenuKind::Shulker, 3, &storages_.ensure(pos, kind).items, false, text("block.minecraft." + name), kind, &pos);
+            openLocalMenu(RemoteMenuKind::Shulker, 3, &containerStorage(pos, kind).items, false, text("block.minecraft." + name), kind, &pos);
             return true;
         case StorageKind::Hopper:
-            openLocalMenu(RemoteMenuKind::Hopper, 0, &storages_.ensure(pos, kind).items, false, text("container.hopper"), kind, &pos);
+            openLocalMenu(RemoteMenuKind::Hopper, 0, &containerStorage(pos, kind).items, false, text("container.hopper"), kind, &pos);
             return true;
         case StorageKind::Dispenser:
-            openLocalMenu(RemoteMenuKind::Dispenser, 0, &storages_.ensure(pos, kind).items, false, text(name == "dropper" ? "container.dropper" : "container.dispenser"), kind, &pos);
+            openLocalMenu(RemoteMenuKind::Dispenser, 0, &containerStorage(pos, kind).items, false, text(name == "dropper" ? "container.dropper" : "container.dispenser"), kind, &pos);
             return true;
         case StorageKind::Furnace:
         case StorageKind::BlastFurnace:
         case StorageKind::Smoker: {
             const RemoteMenuKind menuKind = kind == StorageKind::Furnace ? RemoteMenuKind::Furnace : kind == StorageKind::BlastFurnace ? RemoteMenuKind::BlastFurnace : RemoteMenuKind::Smoker;
-            openLocalMenu(menuKind, 0, &storages_.ensure(pos, kind).items, false, text(kind == StorageKind::Furnace ? "container.furnace" : kind == StorageKind::BlastFurnace ? "container.blast_furnace" : "container.smoker"),
+            openLocalMenu(menuKind, 0, &containerStorage(pos, kind).items, false, text(kind == StorageKind::Furnace ? "container.furnace" : kind == StorageKind::BlastFurnace ? "container.blast_furnace" : "container.smoker"),
                           kind, &pos);
             return true;
         }
         case StorageKind::BrewingStand:  // BrewingStandBlock.useWithoutItem: no sound of its own, the window just opens
-            openLocalMenu(RemoteMenuKind::BrewingStand, 0, &storages_.ensure(pos, kind).items, false, text("container.brewing"), kind, &pos);
+            openLocalMenu(RemoteMenuKind::BrewingStand, 0, &containerStorage(pos, kind).items, false, text("container.brewing"), kind, &pos);
             return true;
         case StorageKind::ModContainer: {
             // A block a mod registered that holds items: as many rows as its slots need, titled by the key its behaviour gave.
@@ -434,6 +490,7 @@ bool GameSession::useBlockContainer(int x, int y, int z) {
 // One game tick of every furnace whose chunk is loaded: fuel burns, food and ore cook, the block's flame follows; and the numbers a furnace window shows are brought up to date.
 void GameSession::tickContainers() {
     if (remote_) return;
+    adoptPendingLoot();
     packBrokenShulkers();
     // A villager's window follows the villager: a restock (twice a day) puts an offer that was used up back in stock, and the result slot has to
     // be there again for the next click, as the game's menu re-reads its offers every slot change.

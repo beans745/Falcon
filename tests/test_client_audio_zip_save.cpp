@@ -584,6 +584,9 @@ void test_chunk_cache() {
     auto grid = std::make_shared<BiomeGrid>();
     for (std::size_t i = 0; i < grid->ids.size(); ++i) grid->ids[i] = static_cast<std::uint8_t>(i % 11);
     chunk->biomes = grid;
+    // Containers a structure left with a loot table: the pending list is part of the cached chunk too (format 2).
+    chunk->pendingLoot.push_back(PendingLoot{10, 64, -3, "chests/ruined_portal", 123456789, true});
+    chunk->pendingLoot.push_back(PendingLoot{-3021, 40, 77, "chests/igloo_chest", 0, false});
 
     const std::vector<unsigned char> packed = ChunkCache::compress(*chunk);
     CHECK(!packed.empty());
@@ -592,6 +595,16 @@ void test_chunk_cache() {
     if (!back) return;
     CHECK(sameBlocks(*chunk, *back) && back->sections[1] == nullptr && back->sections[0] != nullptr && back->sections[9] != nullptr);
     CHECK(back->biomes != nullptr && back->biomes->ids == grid->ids);
+    const auto sameLoot = [](const Chunk& a, const Chunk& b) {
+        if (a.pendingLoot.size() != b.pendingLoot.size()) return false;
+        for (std::size_t i = 0; i < a.pendingLoot.size(); ++i) {
+            const PendingLoot& x = a.pendingLoot[i];
+            const PendingLoot& y = b.pendingLoot[i];
+            if (x.x != y.x || x.y != y.y || x.z != y.z || x.table != y.table || x.seed != y.seed || x.hasSeed != y.hasSeed) return false;
+        }
+        return true;
+    };
+    CHECK(sameLoot(*chunk, *back));
     CHECK(packed.size() < chunk->memoryBytes());  // smaller than the chunk as it sits in memory
     CHECK(ChunkCache::decompress({1, 2, 3}) == nullptr && ChunkCache::decompress({}) == nullptr);  // garbage is refused, not trusted
 
@@ -602,12 +615,12 @@ void test_chunk_cache() {
     cache.hold(here, chunk);
     CHECK(cache.contains(here) && cache.count() == 1 && cache.packedBytes() == 0);  // not packed yet
     const auto early = cache.take(here);  // taken before it was packed: the chunk itself, minus its light
-    CHECK(early != nullptr && sameBlocks(*chunk, *early) && !cache.contains(here));
+    CHECK(early != nullptr && sameBlocks(*chunk, *early) && sameLoot(*chunk, *early) && !cache.contains(here));
     cache.hold(here, chunk);
     cache.pack(here);
     CHECK(cache.contains(here) && cache.packedBytes() > 0 && cache.packedBytes() < 40000);
     const auto restored = cache.take(here);
-    CHECK(restored != nullptr && sameBlocks(*chunk, *restored) && !cache.contains(here) && cache.packedBytes() == 0);
+    CHECK(restored != nullptr && sameBlocks(*chunk, *restored) && sameLoot(*chunk, *restored) && !cache.contains(here) && cache.packedBytes() == 0);
 
     // Over the budget the chunks furthest from the player are forgotten first.
     ChunkCache budgeted(packed.size() * 3 + packed.size() / 2);

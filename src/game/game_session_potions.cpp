@@ -389,8 +389,8 @@ void GameSession::splashPotion(const LocalPotion& potion) {
 
 // ThrowableItemProjectile.onHit for the four things that are not a bottle. A snowball and an egg hurt a blaze and the ender dragon for
 // three points and nothing else (Snowball.onHitEntity, ThrownEgg.onHitEntity: any other body is pushed, not hurt); an ender pearl takes
-// its thrower after it (ThrownEnderpearl.hitEntity); and a wind charge bursts, pushing what stands within a block and a half of it away
-// without hurting it (WindCharge's explosion, which breaks no block).
+// its thrower after it (ThrownEnderpearl.hitEntity); and a wind charge bursts, pushing what stands within 1.2 blocks of it away without
+// hurting it (WindCharge's explosion, which breaks no block but triggers wind-charge blocks).
 void GameSession::breakThrowable(const LocalPotion& shot) {
     const std::array<double, 3> where = {shot.x, shot.y, shot.z};
     const std::string& kind = shot.throwable;
@@ -418,30 +418,19 @@ void GameSession::breakThrowable(const LocalPotion& shot) {
         return;
     }
     if (kind == "wind_charge") {
-        playWorldSound("item.wind_charge.wind_burst", SoundSource::Neutral, 1.0f, 1.0f, &where);
-        constexpr double kRadius = 1.5;
-        if (mobSim_ != nullptr) {
-            std::vector<int> near;  // (the ids first: nothing is changed while the list is walked)
-            for (const Mob& m : mobSim_->mobs()) {
-                const double dx = m.x - shot.x, dy = m.y + static_cast<double>(m.height) / 2.0 - shot.y, dz = m.z - shot.z;
-                if (m.dead() || dx * dx + dy * dy + dz * dz > kRadius * kRadius) continue;
-                near.push_back(m.id);
-            }
-            for (const int id : near) {
-                const Mob* m = mobSim_->find(id);
-                if (m == nullptr) continue;
-                mobSim_->push(id, 0.5f, shot.x - m->x, shot.z - m->z);  // (away from the burst)
-            }
+        // WindCharge.onHit -> level.explode(this, null, AbstractWindCharge.EXPLOSION_DAMAGE_CALCULATOR, pos.x, pos.y, pos.z, 1.2f,
+        // false, ExplosionInteraction.TRIGGER, GUST_EMITTER_SMALL, GUST_EMITTER_LARGE, WeightedList.of(), WIND_CHARGE_BURST):
+        // ServerExplosion.explode with TRIGGER breaks no block, hurts nobody, triggers wind-charge blocks in shuffled order and pushes
+        // bodies and loose items away from the centre (SimpleExplosionDamageCalculator: radius 1.2, knockback multiplier 1.22).
+        // ClientPacketListener.handleExplosion: the wind burst sound in Blocks at volume 4.0 with the 0.7..0.9 random pitch, then the
+        // particle. ServerExplosion.isSmall() is radius < 2.0f || !interactsWithBlocks, so radius 1.2 is small: the packet carries
+        // gust_emitter_small, added at the centre with speed (1, 0, 0).
+        if (const EnchantmentRegistry* registry = enchantments(); registry != nullptr && registry_ != nullptr) {
+            const TriggerBlast blast = windChargeBlast(*registry_, *registry);
+            if (physics_ != nullptr) physics_->triggerExplosion(shot.x, shot.y, shot.z, blast);
         }
-        const double dx = player_.x - shot.x, dy = player_.y + 0.9 - shot.y, dz = player_.z - shot.z;
-        const double distance = std::sqrt(dx * dx + dy * dy + dz * dz);
-        if (!remote_ && !dead_ && distance < kRadius && distance > 1.0e-4) {
-            const double push = 0.5 * (1.0 - distance / kRadius) + 0.25;
-            player_.vx += dx / distance * push;
-            player_.vy += 0.25 + push * 0.5;
-            player_.vz += dz / distance * push;
-            player_.fallDistance = 0.0;
-        }
+        playWorldSound("entity.wind_charge.wind_burst", SoundSource::Blocks, 4.0f, explosionSoundPitch(randomFloat(), randomFloat()), &where);
+        particles_.spawnNamed("gust_emitter_small", shot.x, shot.y, shot.z, 1.0, 0.0, 0.0, true);
         falcon::log::line("a wind charge burst at %.2f %.2f %.2f\n", shot.x, shot.y, shot.z);  // (a test aid)
         return;
     }

@@ -187,6 +187,7 @@ std::size_t Chunk::memoryBytes() const {
     for (const SectionPtr& s : sections) {
         if (s && !s->isUniform()) bytes += s->memoryBytes();  // uniform sections are shared
     }
+    for (const PendingLoot& loot : pendingLoot) bytes += sizeof(PendingLoot) + loot.table.size();
     return bytes;
 }
 

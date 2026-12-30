@@ -60,6 +60,7 @@ void ParticleSystem::quiesce() {
 void ParticleSystem::clear() {
     quiesce();
     particles_.clear();
+    children_.clear();
     attackEmitters_.clear();
 }
 
@@ -214,7 +215,7 @@ void ParticleSystem::refreshLight(Particle& particle) const {
 }
 
 void ParticleSystem::push(Particle particle) {
-    if (particle.sheet < 0 && particle.layer < 0) return;  // nothing to draw it with: not worth a place in the pool
+    // A particle with no picture (a GustSeedParticle, a gust when no sprite is loaded here) stays in the pool for its tick maths; the render lists skip it.
     if (particle.sheet >= 0) {
         const ParticleSprites& sheet = *sheets_[static_cast<std::size_t>(particle.sheet)];
         particle.frameCount = std::max<int>(1, static_cast<int>(sheet.frames.size()));
@@ -476,16 +477,38 @@ std::size_t ParticleSystem::spawnNamed(std::string_view name, double x, double y
 
 std::size_t ParticleSystem::spawnTinted(std::string_view name, double x, double y, double z, double xs, double ys, double zs, const std::array<float, 3>& colour, bool force) {
     quiesce();
+    // A gust and its emitters exist even when this run has no sprites to draw them with: the gust keeps its tick maths, the emitter keeps
+    // putting gusts out, and the renderer simply has nothing to draw (its `sheet` stays -1). Their ParticleType flags decide the spawn policy:
+    // GUST, GUST_EMITTER_LARGE and GUST_EMITTER_SMALL override the limiter, SMALL_GUST does not (ParticleTypes).
+    const bool emitter = name == "gust_emitter_large" || name == "gust_emitter_small";
+    const bool pictureless = emitter || name == "gust" || name == "small_gust";
+    const bool forced = force || name == "gust" || emitter;
     int sheet = -1, frames = 1;
-    if (!resolveSheet(name, sheet, frames)) return 0;
-    if (!force && spawnPolicy_ && !spawnPolicy_(x, y, z)) return 0;
+    if (!emitter) resolveSheet(name, sheet, frames);
+    if (!pictureless && sheet < 0) return 0;
+    if (!forced && spawnPolicy_ && !spawnPolicy_(x, y, z)) return 0;
     Particle p;
     p.x = p.px = x;
     p.y = p.py = y;
     p.z = p.pz = z;
     p.sheet = sheet;
     p.frameCount = frames;
+    if (emitter) {
+        // GustSeedParticle.Provider: (3.0, 7, 0) large, (1.0, 3, 2) small (GustProviders / ParticleResources).
+        const bool large = name == "gust_emitter_large";
+        p.lifetime = large ? 7.0 : 3.0;
+        p.emitterScale = large ? 3.0 : 1.0;
+        p.emitterDelay = large ? 0 : 2;
+        p.motion = Particle::Motion::GustEmitter;
+        p.collide = false;
+        p.gameGravity = 0.0f;
+        p.size = 0.0f;
+        for (std::size_t i = 0; i < 3; ++i) p.color[i] *= colour[i];
+        push(p);
+        return 1;
+    }
     if (!makeKind(name, p, xs, ys, zs)) {
+        if (pictureless) return 0;  // (only gust and small_gust have the pictureless fallback above; makeKind handles them)
         // SingleQuadParticle's own constructor, as a named particle that asks for nothing more behaves: base lifetime, Particle's scatter of the speed
         // asked for, and a quad of random size.
         p.lifetime = static_cast<double>(static_cast<int>(4.0f / (random() * 0.9f + 0.1f)));
@@ -546,6 +569,23 @@ void ParticleSystem::tick(const Level* level) {
         p.py = p.y;
         p.pz = p.z;
         p.age += 1.0;
+        if (p.motion == Particle::Motion::GustEmitter) {
+            // GustSeedParticle.tick: at the age before this tick's increment, when age % (delay + 1) == 0, three gusts are scattered
+            // through a box `scale` wide each way (d = (nextDouble - nextDouble) * scale) with zero speed; then the age goes up and the
+            // seed is removed at lifetime. The gusts are added with GUST's overrideLimiter flag, so they always bypass the spawn policy.
+            if (p.age <= p.lifetime) {  // (this tick's increment included: the last emission is at age lifetime - 1, just before removal)
+                const int seedAge = static_cast<int>(p.age) - 1;
+                if (seedAge % (p.emitterDelay + 1) == 0) {
+                    for (int i = 0; i < 3; ++i) {
+                        const double dx = (static_cast<double>(random()) - static_cast<double>(random())) * p.emitterScale;
+                        const double dy = (static_cast<double>(random()) - static_cast<double>(random())) * p.emitterScale;
+                        const double dz = (static_cast<double>(random()) - static_cast<double>(random())) * p.emitterScale;
+                        children_.push_back({"gust", p.x + dx, p.y + dy, p.z + dz, 0.0, 0.0, 0.0, true});
+                    }
+                }
+            }
+            continue;
+        }
         if (!p.alive()) continue;
         if (p.motion != Particle::Motion::Physics && p.motion != Particle::Motion::Lava) {
             tickKind(p, level);
@@ -601,7 +641,7 @@ void ParticleSystem::tick(const Level* level) {
     // (What the particles put out this tick: not ticked until the next one.)
     std::vector<Child> born;
     born.swap(children_);
-    for (const Child& c : born) spawnNamed(c.name, c.x, c.y, c.z, c.vx, c.vy, c.vz);
+    for (const Child& c : born) spawnNamed(c.name, c.x, c.y, c.z, c.vx, c.vy, c.vz, c.force);
     // ParticleEngine.tick: the tracking emitters tick after the particles (their children are not ticked again until the next tick).
     if (!attackEmitters_.empty()) {
         std::vector<AttackEmitter> keep;
@@ -655,6 +695,7 @@ void ParticleSystem::buildOrder(const Frustum& frustum, const std::array<double,
     const float partial = std::clamp(partialTick, 0.0f, 1.0f);
     for (const std::uint32_t index : pendingOrder_) {
         const Particle& p = particles_[index];
+        if (p.sheet < 0 && p.layer < 0) continue;  // nothing to draw (a gust seed, a pictureless gust): never in a render list
         if (cull) {
             // Where it is drawn, relative to the camera, and a sphere round its quad (the billboard corners reach sqrt(2) * size from
             // its middle; the curves only ever shrink it). Particles whose quad cannot touch the view are not drawn at all.

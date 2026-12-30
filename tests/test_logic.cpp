@@ -13,6 +13,9 @@ int main() {
     testMobSpawning();
     testMobDespawn();
     testMobPathRules();
+    testMobPathVanilla();
+    testMobPath26();
+    testMobNavigationParity();
     testMobCreeper();
     testMobChase();
     testMobEquipment();
@@ -20,6 +23,7 @@ int main() {
     testLegacyRandom();
     testHangingPlacement();
     testEffectRules();
+    testPlayerClimbable();
     testFishingBobber();
     testBrewingPotions();
     testProjectileRules();
@@ -41,6 +45,8 @@ int main() {
     testParticles();
     testParticlePhysics();
     testParticleBatch();
+    testGustParticles();
+    testSmashParticles();
     testParticleEmitters();
     testOverlays();
     testModPlayerClamp();
