@@ -111,7 +111,7 @@ What a singleplayer world does beyond its terrain, how it is built, and what was
   `blackstone_blobs` and the ores; the feature classes behind them (`random_neighbor_spread`, `overlay`, `single_block_pillar`, `projected_random_patchy_square`,
   `stepped_column_cluster`, `huge_fungus`, `delta_feature`, `netherrack_replace_blobs`, plus the shared `spring_feature`, `simple_block` and `block_column`) are ported in
   `src/world/feature_nether.cpp` and named by their 26.3 class. The hand-written pass this file used to run is gone, so a block the data places is placed once. Not done: bastions,
-  nether fossils, and `end_podium` / `bonus_chest` / `void_start_platform` (the other feature types no Nether or End list names).
+  nether fossils, and `end_podium` / `bonus_chest` (the other feature types no Nether or End list names).
 - The dimensions' structures (`world/structure_nether_end.cpp`, placed by the game's own `structure_set` grids, `world/structures.cpp`):
   - **The nether fortress** on `nether_complexes` (spacing 27, separation 4, salt 30084232; the fortress takes the 2/5 of a place that its weight in the set gives it and bastions, which are not
     drawn, none) at y 64: two bridges of nether bricks crossing over the lava sea on arches down to the ground, railings of nether brick fence, rooms at the ends of the bridges, a blaze spawner
@@ -171,6 +171,9 @@ random per chunk and per feature, the game's `FeatureSorter` order, and the plac
   position one and `regrow`), and `canSpreadFrom` / `canPlaceGrowth`. **A patch is cut at the chunk border**: the port answers air for blocks of a neighbouring chunk (it re-runs a
   neighbour's features against this chunk's world), so a cursor that walks out of the chunk comes to rest there, and a neighbour's patch does not reach in. Within a chunk the spread is
   the game's. The sculk particles and sounds the game plays while it spreads are not played (they write no block).
+* **The Void's start platform** (`void_start_platform`): the 33 x 33 stone square at `originY + 3`, centred on (8, 8) with
+  cobblestone at the centre. Each of the nine chunks around (0, 0) writes only its own 16 x 16 slice; an origin further
+  than one chunk away returns without writing.
 * **The End**: `end_platform`, `end_spike` (the ten pillars with the game's own seed-derived places and the two cages), `end_gateway_return`, `chorus_plant` and `end_island` (the small
   islands of the `small_end_islands` biome: a ball of end stone of radius 4..6, one block lower and smaller per layer) are placed through `Features` over the End's own island terrain.
   That terrain is the game's: the End's noise router's `final_density` reaches `end/sloped_cheese` = `end/islands` (the main island's `distance_to_point`/`slice` term maxed with
@@ -179,11 +182,10 @@ random per chunk and per feature, the game's `FeatureSorter` order, and the plac
 
 **Still not the game's:**
 
-* **`large_dripstone`**: not written (its columns, bluntness and wind are their own feature class).
 * **`sculk_vein`** as a *placed* feature (`sculk_vein` on its own) is still one block from `multiface_growth` without its spread; the spread inside a `sculk_patch` is the game's now.
   The same spread is missing from glow lichen and the other `multiface_growth` blocks.
 * **The End's exit portal** (`end_podium`, `dragon_egg`): not placed by `Features`.
-* **The other features** of the data this port does not read: `fallen_tree`, `fossil`, `vines`, `spike`, `underwater_magma`, `blue_ice`, `end_podium`, `bonus_chest`, `void_start_platform`.
+* **The other features** of the data this port does not read: `end_podium`, `bonus_chest`.
   A placed feature whose configured feature has one of those types is not placed (the probe prints it under "not drawn yet").
 
 ## Particles and small interactions

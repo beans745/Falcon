@@ -142,13 +142,16 @@ void test_block_support_real(const std::filesystem::path& dataDir, const BlockRe
     // Crops need light >= 8 as well as farmland.
     world[{7, 0, 0}] = b("farmland");
     CHECK(support->canSurvive(b("wheat"), 7, 1, 0, at, &bright) && !support->canSurvive(b("wheat"), 7, 1, 0, at, &dark));
-    // A door is two blocks as well, and does not care about soil.
+    // A door is two blocks as well, and its lower half needs a solid block below it.
     const Block doorLower = b("oak_door[half=lower]"), doorUpper = b("oak_door[half=upper]");
     world.clear();
+    world[{0, 0, 0}] = b("stone");
     world[{0, 1, 0}] = doorLower;
     CHECK(support->afterNeighborChange(doorLower, 0, 1, 0, at) == air);  // its upper half is missing
     world[{0, 2, 0}] = doorUpper;
     CHECK(support->afterNeighborChange(doorLower, 0, 1, 0, at) == doorLower && support->afterNeighborChange(doorUpper, 0, 2, 0, at) == doorUpper);
+    world[{0, 0, 0}] = air;
+    CHECK(support->afterNeighborChange(doorLower, 0, 1, 0, at) == air);  // without its support the lower half goes too
 }
 
 void test_item_registry_and_recipes_real(const std::filesystem::path& dataDir) {
