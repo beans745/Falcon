@@ -194,7 +194,7 @@ random per chunk and per feature, the game's `FeatureSorter` order, and the plac
 * By hand or tool: shovel paths and putting out campfires, hoe tilling, waxing and scraping copper, cake, flower pots, berries, carving pumpkins, snuffing candles, bone meal and the composter.
 * Blocks with rules of their own (`game_session_blockuse.cpp`, `world/block_stacking.cpp`, `world/block_support.cpp`): candles, pickles, eggs, petals and snow stack; stairs, fences, panes,
   walls and gates connect; scaffolding; chiseled bookshelves, decorated pots, jukeboxes and campfire cooking; bells, respawn anchors, beds exploding outside the Overworld; bubble columns;
-  cactus, magma, campfire and berry damage; ore experience. **Not done**: climbing inside scaffolding was not touched here, and signs cannot be written on.
+  cactus, magma, campfire and berry damage; ore experience. **Not done**: signs cannot be written on.
 * Not checked by eye: most of the above. The counts and colours are from the classes or close to them.
 
 ## Buckets, lava and /tp
