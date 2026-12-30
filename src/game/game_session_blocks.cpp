@@ -651,6 +651,7 @@ void GameSession::interact(double dt, bool active) {
     }
     breakCooldown_ = std::max(0.0, breakCooldown_ - dt);
     placeCooldown_ = std::max(0.0, placeCooldown_ - dt);
+    missCooldown_ = std::max(0.0, missCooldown_ - dt);
     if (!active) {  // a screen open lets go of a toggled key
         attackLatched_ = useLatched_ = attackRawO_ = useRawO_ = false;
         useHeld_ = false;
@@ -683,6 +684,9 @@ void GameSession::interact(double dt, bool active) {
     useRawO_ = useDown;
     bool attack = services_.options.toggleAttack ? attackLatched_ : attackDown;
     const bool use = services_.options.toggleUse ? useLatched_ : useDown;
+    // Minecraft.continueAttack(false) clears missTime the moment the attack button is let go, so the lock only holds while it is held.
+    if (!attack) missCooldown_ = 0.0;
+    const auto attackReady = [&] { return attack && missCooldown_ <= 0.0; };
     if (std::getenv("FALCON_USE_LOG") != nullptr) {  // (a test aid: the use key and whether a screen is taking the tick)
         static int lastUseState = -1, lastActiveState = -1;
         if (static_cast<int>(use) != lastUseState || static_cast<int>(active) != lastActiveState) {
@@ -751,7 +755,7 @@ void GameSession::interact(double dt, bool active) {
             return;
         }
     }
-    if (remote_ && attack) {  // a player or mob under the crosshair, nearer than what is behind it, is hit (not dug at): the server is told, the arm swings, the attack timer starts over
+    if (remote_ && attackReady()) {  // a player or mob under the crosshair, nearer than what is behind it, is hit (not dug at): the server is told, the arm swings, the attack timer starts over
         const int entity = entityUnderCrosshair(eye, look, std::min(entityReach, target_ ? target_->distance : entityReach));
         if (entity >= 0) {
             stopDigging();
@@ -766,10 +770,7 @@ void GameSession::interact(double dt, bool active) {
             breakCooldown_ = kRepeatDelay;  // one click = one hit, not two
         }
     }
-    // A left click at nothing still swings the arm, and the server is told (ServerboundSwingPacket): a plugin that answers a swing - a lobby selector that
-    // reacts to the air, a "hit it to use it" item - hears it exactly as it does from the game, which swings whether or not something is in reach.
-    if (remote_ && attack && freshPress && !hitEntity && !target_.has_value()) swingArm();
-    if (!remote_ && attack && info_.gameType != 3 && (mobSim_ || !localBoats_.empty() || !localMinecarts_.empty() || !localHangings_.empty() || !modEntities().empty())) {  // a mob, boat, cart, painting or mod entity under the crosshair, nearer than what is behind it, is hit (not dug at)
+    if (!remote_ && attackReady() && info_.gameType != 3 && (mobSim_ || !localBoats_.empty() || !localMinecarts_.empty() || !localHangings_.empty() || !modEntities().empty())) {  // a mob, boat, cart, painting or mod entity under the crosshair, nearer than what is behind it, is hit (not dug at)
         const double pickReach = std::min(entityReach, target_ ? target_->distance : entityReach);
         double mobDistance = pickReach, boatDistance = pickReach, cartDistance = pickReach, hangingDistance = pickReach, modEntityDistance = pickReach;
         const int mob = mobSim_ ? mobSim_->pick(eye, look, pickReach, &mobDistance) : -1;
@@ -970,13 +971,15 @@ void GameSession::interact(double dt, bool active) {
         }
     }
     if (usingItem_) return;  // (with something being used, nothing is dug, hit or put down)
-    if (attack && freshPress && !target_ && breakCooldown_ <= 0.0) {  // a click at the air swings once and starts the attack cooldown over (a miss counts as an attack); holding the button does not swing again and again
-        breakCooldown_ = kRepeatDelay;
+    // Minecraft.startAttack's MISS branch: a left click at nothing swings the arm, resets the attack strength and sets missTime to ten ticks.
+    // While missTime is running neither continueAttack nor a dig starts; letting the button go clears it at once.
+    if (attackReady() && freshPress && !target_) {
+        missCooldown_ = kMissTime;
         swingArm();
         hand_.resetAttackStrength();
         sinceAttack_ = 0;
     }
-    if (attack && !creative() && info_.gameType < 2) digSurvival(dt, freshPress);
+    if (attackReady() && !creative() && info_.gameType < 2) digSurvival(dt, freshPress);
     if (use && placeCooldown_ <= 0.0 && !remote_ && !useStack.isEmpty()) {  // (on a server the click goes to it)
         // FishingRodItem.use: a rod with a bobber out reels that one in, and a rod without one casts a bobber out from the eye. A block
         // that answers to the click (a chest, a lever) takes it first, as the game's useItemOn does before the item is used.
@@ -1207,7 +1210,7 @@ void GameSession::interact(double dt, bool active) {
     }
     if (!target_) return;
 
-    if (attack && creative() && breakCooldown_ <= 0.0) {  // creative: every block goes at once, five ticks apart
+    if (attackReady() && creative() && breakCooldown_ <= 0.0) {  // creative: every block goes at once, five ticks apart
         breakCooldown_ = kRepeatDelay;
         if (target_->y > kMinY) {  // the floor of the world stays
             if (remote_) remote_->sendDig(net::kActionStartDestroy, target_->x, target_->y, target_->z, target_->face);

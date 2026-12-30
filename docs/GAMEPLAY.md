@@ -980,12 +980,12 @@ end with where the change would go.
   `falcon_tests` (`test_client_chat.cpp`: the draft of a message and of a command, blank text, discard).
   **Not checked**: none of this has been built or run (another change was being made in the same tree),
   and everything that goes to a server needs one to be seen: see the list below.
+* **A use repeats every 4 ticks, and a swing at nothing locks attacking for 10 ticks**:
+  `Minecraft.startUseItem`'s `rightClickDelay` is 4 (`kPlaceDelay`), and `Minecraft.missTime` is
+  10 (`kMissTime`). A click at nothing swings, resets the attack strength and stops `continueAttack`
+  and survival digging from starting until the ten ticks run out; letting the attack button go
+  clears the lock at once (`GameSession::interact`, `game_session_blocks.cpp`).
 * **What still differs, and where the change goes** (not done in this pass):
-  * A use repeats every 5 ticks; the game's `rightClickDelay` is 4 (`kPlaceDelay` is in
-    `game_session_internal.hpp`, and every `placeCooldown_ = kRepeatDelay` in
-    `GameSession::interact` — `game_session_blocks.cpp` — should be `kPlaceDelay`).
-  * A swing at nothing locks attacking for 5 ticks; the game's `missTime` is 10, and it also stops a dig
-    from starting (`Minecraft.startAttack` / `continueAttack`).
   * A shield is drawn raised on other players but does nothing in the player's own hand: no use state,
     no block, no axe disable (`LivingEntity.getUseItem` / `Player.isDamageSourceBlocked`).
   * A bow, a crossbow and a trident do nothing in a world of this computer (no arrow: the server does
