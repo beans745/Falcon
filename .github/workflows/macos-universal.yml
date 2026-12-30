@@ -1,0 +1,114 @@
+# Universal (x86_64 + arm64) macOS build of the Falcon launcher and client, built on an Intel runner.
+# The client and launcher run natively on Apple silicon and on Intel Macs.
+name: macOS Universal
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools on the image
+        run: |
+          cmake --version
+          ninja --version
+          XCODE_SSL="$(brew --prefix openssl@3)"
+          echo "Homebrew OpenSSL at $XCODE_SSL"
+          lipo -info "$XCODE_SSL/lib/libssl.a" "$XCODE_SSL/lib/libcrypto.a"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      # Homebrew on the Intel runner only has x86_64 archives. Build the same OpenSSL release for arm64, then
+      # lipo the two static archives together so CMake links one universal libssl/libcrypto into both slices.
+      - name: Build universal OpenSSL static libraries
+        run: |
+          set -euo pipefail
+          BREW_SSL="$(brew --prefix openssl@3)"
+          VER="$(brew list --versions openssl@3 | head -1 | awk '{print $2}')"
+          echo "Building OpenSSL $VER for arm64"
+          curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${VER}/openssl-${VER}.tar.gz" -o /tmp/openssl.tar.gz
+          mkdir -p /tmp/openssl-src
+          tar xzf /tmp/openssl.tar.gz -C /tmp/openssl-src --strip-components=1
+          cd /tmp/openssl-src
+          ./Configure darwin64-arm64-cc no-shared no-tests --prefix=/tmp/openssl-arm64 --openssldir=/tmp/openssl-arm64/ssl
+          make -j 4 build_sw
+          lipo -info libssl.a libcrypto.a
+          UNI="$RUNNER_TEMP/openssl-universal"
+          mkdir -p "$UNI/lib" "$UNI/include"
+          cp -R "$BREW_SSL/include/"* "$UNI/include/"
+          lipo -create "$BREW_SSL/lib/libssl.a" libssl.a -output "$UNI/lib/libssl.a"
+          lipo -create "$BREW_SSL/lib/libcrypto.a" libcrypto.a -output "$UNI/lib/libcrypto.a"
+          lipo -info "$UNI/lib/libssl.a" "$UNI/lib/libcrypto.a"
+
+      - name: Configure
+        run: |
+          UNI="$RUNNER_TEMP/openssl-universal"
+          cmake --preset release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DCMAKE_OSX_ARCHITECTURES="x86_64;arm64" \
+            -DOPENSSL_ROOT_DIR="$UNI" \
+            -DFALCON_BUILD_LAUNCHER=ON
+
+      - name: Build the client
+        run: cmake --build --preset release -j 4 -- -k 0
+
+      - name: Build the launcher (the client is embedded in it)
+        run: cmake --build --preset launcher -j 4 -- -k 0
+
+      - name: Check the universal slices and linked libraries
+        run: |
+          set -euo pipefail
+          for binary in build/Falcon build/licensed/Falcon dist-launcher/FalconLauncher.app/Contents/MacOS/FalconLauncher; do
+            echo "== $binary"
+            file "$binary"
+            lipo -info "$binary"
+            lipo -info "$binary" | grep -q 'x86_64'
+            lipo -info "$binary" | grep -q 'arm64'
+          done
+          for binary in build/Falcon build/licensed/Falcon dist-launcher/FalconLauncher.app/Contents/MacOS/FalconLauncher; do
+            echo "== $binary"
+            otool -L "$binary"
+            if otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)'; then
+              echo "error: $binary links a library that is not part of macOS" >&2
+              exit 1
+            fi
+          done
+
+      - name: Runs on the macOS the bundle promises
+        run: |
+          python3 - <<'PY'
+          import plistlib, re, subprocess, sys
+          plist = plistlib.load(open("dist-launcher/FalconLauncher.app/Contents/Info.plist", "rb"))
+          promised = plist["LSMinimumSystemVersion"]
+          def parts(v):
+              n = [int(x) for x in v.split(".")]
+              return tuple((n + [0, 0])[:2])
+          for binary in ["build/Falcon", "build/licensed/Falcon", "dist-launcher/FalconLauncher.app/Contents/MacOS/FalconLauncher"]:
+              listing = subprocess.run(["otool", "-l", binary], capture_output=True, text=True, check=True).stdout
+              found = re.findall(r"LC_BUILD_VERSION.*?minos (\d+\.\d+(?:\.\d+)?)", listing, re.S)
+              if not found:
+                  sys.exit(f"error: {binary} has no LC_BUILD_VERSION")
+              for minos in found:
+                  print(f"{binary}: minos {minos}, Info.plist promises {promised}")
+                  if parts(minos) > parts(promised):
+                      sys.exit(f"error: {binary} needs macOS {minos}, newer than LSMinimumSystemVersion {promised}")
+          PY
+
+      - name: Upload the universal Mac build
+        uses: actions/upload-artifact@v4
+        with:
+          name: falcon-macos-universal
+          path: |
+            build/Falcon
+            build/licensed/Falcon
+            dist-launcher/FalconLauncher.app
+          if-no-files-found: error
