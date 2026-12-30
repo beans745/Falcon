@@ -1,6 +1,11 @@
 #pragma once
 
 // Shared by the files of the client tests (test_client*.cpp): the includes, CHECK, and the helpers more than one file uses.
+#include "falcon/render/async_cull.hpp"
+
+#include <atomic>
+#include <thread>
+
 #include "falcon/assets/asset_index.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -245,6 +250,7 @@ inline const double kGroundDragF = static_cast<double>(0.6f * 0.91f);           
 // The tests themselves.
 void test_client_identity();
 void test_options();
+void test_cull_worker_runs_once();
 void test_stream_radius_covers_ready_area();
 void test_mipmaps();
 void test_fluids();

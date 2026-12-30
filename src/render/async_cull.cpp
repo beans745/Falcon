@@ -15,7 +15,9 @@ void CullWorker::loop() {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this] { return stopping_ || job_ != nullptr; });
             if (stopping_) return;
-            work = std::move(job_);
+            // (emptied by exchange, not left to the move: libc++, the library on Android and macOS, leaves a small moved-from
+            // std::function holding its target, and the job then ran again and again under the thread that owns its data)
+            work = std::exchange(job_, nullptr);
         }
         work();
         work = nullptr;

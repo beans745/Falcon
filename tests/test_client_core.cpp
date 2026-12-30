@@ -7,6 +7,16 @@ void test_client_identity() {
     CHECK(!client.version().empty());
 }
 
+// A job runs once. (With the move alone, libc++ kept the job in its slot and ran it for ever.)
+void test_cull_worker_runs_once() {
+    falcon::CullWorker worker;
+    std::atomic<int> runs{0};
+    CHECK(worker.start([&runs] { ++runs; }));
+    worker.wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(runs.load() == 1);
+}
+
 void test_options() {
     const char* argv[] = {"Falcon", "--size", "1280x720", "--seed", "7", "--capture", "a.png"};
     const auto o = falcon::parseOptions(7, argv);
